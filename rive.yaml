@@ -11,4 +11,3 @@ exclude:
 output:
   dir: build
 scripting: wasm
-dangerouslyFast: true
