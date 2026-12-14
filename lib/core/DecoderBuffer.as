@@ -37,7 +37,7 @@ export class BitDecoder {
     }
 
     @inline
-    unsafe getBits(nbits: i32): u32 {
+    getBits(nbits: i32): u32 {
         let off = this.bitOffset;
         let byteOffset = off >> 3;
         // Fast path: enough bytes remain to read 32 bits safely.
@@ -62,7 +62,7 @@ export class BitDecoder {
         return this.getBitsSlow(nbits);
     }
 
-    private unsafe getBitsSlow(nbits: i32): u32 {
+    private getBitsSlow(nbits: i32): u32 {
         if (nbits > 32) {
             this.err = true;
             return 0;
@@ -133,12 +133,12 @@ export class DecoderBuffer {
         this.dataView = Uint8Array.wrap(this.buf, this.base, this.dataSize);
     }
 
-    private unsafe head(): usize {
+    private head(): usize {
         return changetype<usize>(this.buf) + <usize>(this.base + this.pos);
     }
 
     @inline
-    unsafe decodeUint8(): u32 {
+    decodeUint8(): u32 {
         if (this.pos + 1 > this.dataSize) {
             this.err = true;
             return 0;
@@ -148,7 +148,7 @@ export class DecoderBuffer {
         return val;
     }
 
-    unsafe decodeInt8(): i32 {
+    decodeInt8(): i32 {
         if (this.pos + 1 > this.dataSize) {
             this.err = true;
             return 0;
@@ -159,7 +159,7 @@ export class DecoderBuffer {
     }
 
     @inline
-    unsafe decodeUint16(): u32 {
+    decodeUint16(): u32 {
         if (this.pos + 2 > this.dataSize) {
             this.err = true;
             return 0;
@@ -170,7 +170,7 @@ export class DecoderBuffer {
     }
 
     @inline
-    unsafe decodeUint32(): u32 {
+    decodeUint32(): u32 {
         if (this.pos + 4 > this.dataSize) {
             this.err = true;
             return 0;
@@ -180,7 +180,7 @@ export class DecoderBuffer {
         return val;
     }
 
-    unsafe decodeInt32(): i32 {
+    decodeInt32(): i32 {
         if (this.pos + 4 > this.dataSize) {
             this.err = true;
             return 0;
@@ -190,7 +190,7 @@ export class DecoderBuffer {
         return val;
     }
 
-    unsafe decodeFloat32(): f32 {
+    decodeFloat32(): f32 {
         if (this.pos + 4 > this.dataSize) {
             this.err = true;
             return 0;
@@ -200,7 +200,7 @@ export class DecoderBuffer {
         return val;
     }
 
-    unsafe decodeUint64(): u64 {
+    decodeUint64(): u64 {
         if (this.pos + 8 > this.dataSize) {
             this.err = true;
             return 0;
@@ -210,7 +210,7 @@ export class DecoderBuffer {
         return val;
     }
 
-    unsafe decodeBytes(size: i32): Uint8Array? {
+    decodeBytes(size: i32): Uint8Array? {
         if (this.pos + size > this.dataSize) {
             this.err = true;
             return null;

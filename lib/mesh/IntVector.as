@@ -39,7 +39,7 @@ export class IntVector {
     }
 
     @inline
-    unsafe push(value: i32): void {
+    push(value: i32): void {
         if (this._size == this._data.length) {
             this.grow(this._size + 1);
         }
@@ -48,22 +48,22 @@ export class IntVector {
     }
 
     @inline
-    unsafe get(index: i32): i32 {
+    get(index: i32): i32 {
         return load<i32>(this.ptr + (<usize>index << 2));
     }
 
     @inline
-    unsafe set(index: i32, value: i32): void {
+    set(index: i32, value: i32): void {
         store<i32>(this.ptr + (<usize>index << 2), value);
     }
 
     @inline
-    unsafe back(): i32 {
+    back(): i32 {
         return load<i32>(this.ptr + (<usize>(this._size - 1) << 2));
     }
 
     @inline
-    unsafe setBack(value: i32): void {
+    setBack(value: i32): void {
         store<i32>(this.ptr + (<usize>(this._size - 1) << 2), value);
     }
 
@@ -77,7 +77,7 @@ export class IntVector {
     }
 
     // std::vector::resize(n, fill): new slots get |fill|, shrink keeps data.
-    unsafe resize(newSize: i32, fill: i32 = 0): void {
+    resize(newSize: i32, fill: i32 = 0): void {
         if (newSize > this._data.length) {
             this.grow(newSize);
         }

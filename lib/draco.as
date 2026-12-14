@@ -23,7 +23,7 @@ export class DracoAttribute {
 
     // The values as floats: a view sharing data for float attributes, a
     // converted copy otherwise.
-    unsafe toFloat32(): Float32Array {
+    toFloat32(): Float32Array {
         let dt = this.dataType;
         if (dt == DataType.FLOAT32) {
             return Float32Array.wrap(this.data);
@@ -112,7 +112,7 @@ export class DracoMesh {
 
 // Decodes a Draco mesh bitstream (a .drc file's bytes, or the buffer from a
 // glTF KHR_draco_mesh_compression bufferView).
-export unsafe function decode(
+export function decode(
     data: ArrayBuffer, options: DecoderOptions = new DecoderOptions()): DracoMesh {
     let out = new DracoMesh();
 

@@ -58,7 +58,8 @@ export function ansReadInit(ans: AnsDecoder, buf: Uint8Array, offset: i32): i32 
         return 1;
     }
     ans.state += ANS_L_BASE;
-    if (ans.state >= ANS_L_BASE * ANS_IO_BASE) {
+    // The cast keeps this a u32 compare, which rasc's typing rules compile.
+    if (ans.state >= <u32>(ANS_L_BASE * ANS_IO_BASE)) {
         return 1;
     }
     return 0;
@@ -120,7 +121,8 @@ export class RAnsDecoder {
             return 1;
         }
         this.state += this.lRansBase;
-        if (this.state >= this.lRansBase * ANS_IO_BASE) {
+        // The cast keeps this a u32 compare, which rasc's typing rules compile.
+        if (this.state >= <u32>(this.lRansBase * ANS_IO_BASE)) {
             return 1;
         }
         return 0;
@@ -152,7 +154,7 @@ export class RAnsDecoder {
 
     // Batch ransRead() into out[0..count). Hot loop: raw loads/stores off the
     // view data pointers -- this is the single hottest loop in the decoder.
-    unsafe decodeSymbols(out: Uint32Array, count: i32): void {
+    decodeSymbols(out: Uint32Array, count: i32): void {
         let lRansBase = this.lRansBase;
         let ransPrecisionBits = this.ransPrecisionBits;
         let ransPrecisionMask = this.ransPrecisionMask;
