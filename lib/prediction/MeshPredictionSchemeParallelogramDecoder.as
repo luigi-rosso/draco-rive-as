@@ -16,7 +16,7 @@ import { PredictionSchemeWrapDecodingTransform } from "./PredictionSchemeWrapDec
 // e.g. because not all entry points are available yet
 // (C++ ComputeParallelogramPrediction).
 @inline
-export unsafe function computeParallelogramPrediction(
+export function computeParallelogramPrediction(
     dataEntryId: i32, ci: i32, table: CornerTableBase,
     vertexToDataMap: Int32Array, inData: Int32Array, numComponents: i32,
     outPrediction: Int32Array): bool {

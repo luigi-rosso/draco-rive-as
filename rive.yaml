@@ -6,9 +6,9 @@ artboard:
   background: "#101014"
 exclude:
   - verify
+  - lib/rive.yaml
   - _verifyB.as
   - _verifyC.as
 output:
   dir: build
 scripting: wasm
-dangerouslyFast: true

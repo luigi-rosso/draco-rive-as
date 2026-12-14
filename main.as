@@ -49,6 +49,11 @@ function fmtFixed(x: f64, digits: i32): string {
     return out;
 }
 
+function blobBytes(context: Context, name: string): ArrayBuffer? {
+    let blob = context.blob(name);
+    return blob != null ? blob.toArrayBuffer() : null;
+}
+
 // Max abs diff between a decoded f32 array and count floats at byteOff in the
 // golden fixture; -1 when the decoded attribute is missing.
 function attrMaxDiff(arr: Float32Array?, golden: ArrayBuffer, byteOff: i32, count: i32): f64 {
@@ -136,8 +141,8 @@ export class Main extends Layout {
         this.context = context;
         for (let i = 0; i < GOLDEN_NAMES.length; i++) {
             let name = GOLDEN_NAMES[i];
-            let drc = context.blob(name);
-            let golden = context.blob(name + ".golden");
+            let drc = blobBytes(context, name);
+            let golden = blobBytes(context, name + ".golden");
             if (drc == null || golden == null) {
                 context.log("DRACO-GOLDEN: " + name + " FAIL missing blob");
             } else {
@@ -173,7 +178,7 @@ export class Main extends Layout {
     }
 
     private bench(context: Context, name: string, iters: i32): void {
-        let blob = context.blob(name);
+        let blob = blobBytes(context, name);
         if (blob == null) {
             context.log("DRACO-BENCH: missing " + name);
             return;
@@ -196,7 +201,7 @@ export class Main extends Layout {
     }
 
     private soak(context: Context, frame: i32): void {
-        let blob = context.blob(SOAK_NAME);
+        let blob = blobBytes(context, SOAK_NAME);
         if (blob == null) {
             return;
         }
@@ -214,7 +219,7 @@ export class Main extends Layout {
     }
 
     private burst(context: Context): void {
-        let blob = context.blob(SOAK_NAME);
+        let blob = blobBytes(context, SOAK_NAME);
         if (blob == null) {
             return;
         }

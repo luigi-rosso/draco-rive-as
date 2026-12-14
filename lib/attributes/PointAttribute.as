@@ -66,7 +66,7 @@ export class PointAttribute extends GeometryAttribute {
         return this._numUniqueEntries;
     }
 
-    unsafe mappedIndex(pointIndex: i32): u32 {
+    mappedIndex(pointIndex: i32): u32 {
         if (this._identityMapping) {
             return <u32>pointIndex;
         }
@@ -109,7 +109,7 @@ export class PointAttribute extends GeometryAttribute {
 
     // Mirrors C++ PointAttribute::ConvertValue(); writes numComponents values
     // into outVal as float64 (all source types are exactly representable).
-    unsafe convertValue(attIndex: i32, outVal: Float64Array): void {
+    convertValue(attIndex: i32, outVal: Float64Array): void {
         let bytePos = this.byteOffset + this.byteStride * attIndex;
         let buf = this.buffer;
         if (buf == null) {
@@ -162,7 +162,7 @@ export class PointAttribute extends GeometryAttribute {
     }
 
     // Values in point order, numComponents entries of dataType per point.
-    unsafe extractRaw(numPoints: i32): ArrayBuffer {
+    extractRaw(numPoints: i32): ArrayBuffer {
         let entry = dataTypeLength(this.dataType) * this.numComponents;
         let out = new ArrayBuffer(numPoints * entry);
         let buf = this.buffer;

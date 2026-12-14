@@ -34,7 +34,7 @@ export abstract class CornerTableBase {
     }
 
     @inline
-    unsafe opposite(corner: i32): i32 {
+    opposite(corner: i32): i32 {
         let seams = this.isEdgeOnSeam;
         if (corner == kInvalidCornerIndex ||
             (corner < seams.byteLength && load<u8>(seams.dataStart + <usize>corner) != 0)) {
@@ -57,14 +57,14 @@ export abstract class CornerTableBase {
         return corner % 3 == 0 ? corner + 2 : corner - 1;
     }
 
-    unsafe vertex(corner: i32): i32 {
+    vertex(corner: i32): i32 {
         if (corner == kInvalidCornerIndex) {
             return kInvalidVertexIndex;
         }
         return load<i32>(this.cornerToVertexMap.ptr + (<usize>corner << 2));
     }
 
-    unsafe confidentVertex(corner: i32): i32 {
+    confidentVertex(corner: i32): i32 {
         return load<i32>(this.cornerToVertexMap.ptr + (<usize>corner << 2));
     }
 
@@ -86,7 +86,7 @@ export abstract class CornerTableBase {
         return corner % 3;
     }
 
-    unsafe leftMostCorner(vert: i32): i32 {
+    leftMostCorner(vert: i32): i32 {
         return load<i32>(this.vertexCorners.ptr + (<usize>vert << 2));
     }
 

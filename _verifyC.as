@@ -13,7 +13,7 @@ let heapMark: usize = 0;
 
 // Rewinds the bump allocator between decodes so a warm instance reuses its
 // heap; prior results become invalid at the next cAlloc.
-export unsafe function cAlloc(size: i32): usize {
+export function cAlloc(size: i32): usize {
     if (heapMark == 0) {
         heapMark = __mark();
     } else {
@@ -59,7 +59,7 @@ export function cTexcoordsPtr(): usize {
 }
 
 // UTF-16 code units at the string's data pointer.
-export unsafe function cErrorPtr(): usize {
+export function cErrorPtr(): usize {
     return changetype<usize>(result.error);
 }
 
@@ -91,7 +91,7 @@ export function cAttrNormalized(i: i32): i32 {
     return result.attributes[i].normalized ? 1 : 0;
 }
 
-export unsafe function cAttrPtr(i: i32): usize {
+export function cAttrPtr(i: i32): usize {
     return changetype<usize>(result.attributes[i].data);
 }
 
