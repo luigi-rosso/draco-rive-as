@@ -1,0 +1,60 @@
+<Rive version="1" kind="fragment">
+    <Artboard defaultStateMachineId="0:105" clip="true" width="640" height="360" styleId="0:103" name="Mesh" id="0:100">
+        <Fill name="Background" id="0:101">
+            <SolidColor colorValue="FF151412" name="Color" id="0:102"/>
+        </Fill>
+        <LayoutComponentStyle name="Artboard Style" id="0:103"/>
+        <LayoutComponent width="640" height="360" styleId="0:107" name="Root Layout" id="0:106">
+            <LayoutComponentStyle layoutWidthScaleType="1" layoutHeightScaleType="1" widthUnitsValue="3" heightUnitsValue="3" name="Layout Style" id="0:107"/>
+            <ScriptedLayout scriptAssetId="0:80" name="Mesh" id="0:108"/>
+        </LayoutComponent>
+        <StateMachine name="State Machine 1" id="0:105">
+            <StateMachineLayer name="Layer 1" id="0:109">
+                <AnyState x="200" y="-120" id="0:110"/>
+                <ExitState x="400" y="-120" id="0:111"/>
+                <EntryState id="0:112"/>
+            </StateMachineLayer>
+        </StateMachine>
+    </Artboard>
+
+    <Artboard defaultStateMachineId="0:205" clip="true" width="640" height="240" styleId="0:203" name="Bits" id="0:200">
+        <Fill name="Background" id="0:201">
+            <SolidColor colorValue="FF151412" name="Color" id="0:202"/>
+        </Fill>
+        <LayoutComponentStyle name="Artboard Style" id="0:203"/>
+        <LayoutComponent width="640" height="240" styleId="0:207" name="Root Layout" id="0:206">
+            <LayoutComponentStyle layoutWidthScaleType="1" layoutHeightScaleType="1" widthUnitsValue="3" heightUnitsValue="3" name="Layout Style" id="0:207"/>
+            <ScriptedLayout scriptAssetId="0:81" name="Bits" id="0:208"/>
+        </LayoutComponent>
+        <StateMachine name="State Machine 1" id="0:205">
+            <StateMachineLayer name="Layer 1" id="0:209">
+                <AnyState x="200" y="-120" id="0:210"/>
+                <ExitState x="400" y="-120" id="0:211"/>
+                <EntryState id="0:212"/>
+            </StateMachineLayer>
+        </StateMachine>
+    </Artboard>
+
+    <Artboard defaultStateMachineId="0:305" clip="true" width="640" height="360" styleId="0:303" name="Points" id="0:300">
+        <Fill name="Background" id="0:301">
+            <SolidColor colorValue="FF151412" name="Color" id="0:302"/>
+        </Fill>
+        <LayoutComponentStyle name="Artboard Style" id="0:303"/>
+        <LayoutComponent width="640" height="360" styleId="0:307" name="Root Layout" id="0:306">
+            <LayoutComponentStyle layoutWidthScaleType="1" layoutHeightScaleType="1" widthUnitsValue="3" heightUnitsValue="3" name="Layout Style" id="0:307"/>
+            <ScriptedLayout scriptAssetId="0:82" name="Points" id="0:308"/>
+        </LayoutComponent>
+        <StateMachine name="State Machine 1" id="0:305">
+            <StateMachineLayer name="Layer 1" id="0:309">
+                <AnyState x="200" y="-120" id="0:310"/>
+                <ExitState x="400" y="-120" id="0:311"/>
+                <EntryState id="0:312"/>
+            </StateMachineLayer>
+        </StateMachine>
+    </Artboard>
+
+    <ScriptAsset file="mesh_example.as" name="mesh_example" id="0:80"/>
+    <ScriptAsset file="bits_example.as" name="bits_example" id="0:81"/>
+    <ScriptAsset file="points_example.as" name="points_example" id="0:82"/>
+    <BlobAsset file="fish.drc" name="fish" exportFlags="1" id="0:90"/>
+</Rive>
