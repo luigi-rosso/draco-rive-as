@@ -1,18 +1,14 @@
-// Robustness gate: feeds deterministic corruptions of the repo assets
-// (truncations, header counts set to huge values, byte flips, overwrites)
-// plus the known repro cases to the AS decoder. Every case must decode or
-// return ok=false; a trap or wasm memory past MAX_MB fails the run.
-// WASM picks the driver build (default dracoC.wasm from golden.mjs).
+// Damages the assets in ways that repeat from run to run. No case may trap or grow the memory past MAX_MB, and a
+// file that both decoders read has to come out the same. Usage: node fuzz.mjs driver.wasm [part of parts]
 
 import { readFileSync, readdirSync } from 'fs';
-import { dirname, join, basename } from 'path';
-import { fileURLToPath } from 'url';
+import { basename, join } from 'path';
+import { ASSETS, Driver, google } from './driver.mjs';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const ASSETS = join(HERE, '..', 'assets');
-const WASM = process.env.WASM ?? join(HERE, 'dracoC.wasm');
-const MAX_MB = +(process.env.MAX_MB ?? 256);
+const MAX_MB = 256;
 const MAX_SEED_BYTES = 80000;
+const part = +(process.argv[3] ?? 0);
+const parts = +(process.argv[4] ?? 1);
 
 const HUGE = [0xFFFFFFFF, 0x7FFFFFFF, 0x55555555, 0x40000000, 0x10000000, 0x01000000,
     0x00200000, 0x0001FFFF, 0x10000, 0xFFFF, 0x100, 0xFF, 0];
@@ -110,62 +106,39 @@ const REPROS = [
     ['overlong varint index', patch('seq_sparse_varint', [[191, [0x80, 0x80, 0x80, 0x80, 0x01]]]), 'fail'],
 ];
 
-const imports = new Proxy({}, { get: () => new Proxy({}, { get: () => () => 0 }) });
-const module = new WebAssembly.Module(readFileSync(WASM));
-let e = new WebAssembly.Instance(module, imports).exports;
-let highWaterMB = 0;
-
-// 'ok', 'fail', or a failure description.
-function run(input) {
-    try {
-        const ptr = e.cAlloc(input.length);
-        new Uint8Array(e.memory.buffer, ptr, input.length).set(input);
-        const ok = e.cDecode();
-        const mb = e.memory.buffer.byteLength / 1048576;
-        highWaterMB = Math.max(highWaterMB, mb);
-        if (mb > MAX_MB) {
-            e = new WebAssembly.Instance(module, imports).exports;
-            return `memory ${mb} MB`;
-        }
-        return ok ? 'ok' : 'fail';
-    } catch (x) {
-        e = new WebAssembly.Instance(module, imports).exports;
-        return `trap ${x.message}`;
-    }
-}
-
-let cases = 0;
-let failures = 0;
-const counts = { ok: 0, fail: 0 };
-function check(name, input, expect) {
-    cases++;
-    const got = run(input);
-    if (got === 'ok' || got === 'fail') {
-        counts[got]++;
-        if (expect === 'fail' && got !== 'fail') {
-            failures++;
-            console.log(`FAIL ${name}: decoded but must be rejected`);
-        }
-        return;
-    }
-    failures++;
-    if (failures <= 30) {
-        console.log(`FAIL ${name}: ${got}`);
-    }
-}
-
-for (const [desc, bytes, expect] of REPROS) {
-    check(`repro ${desc}`, bytes, expect);
-}
-const seeds = readdirSync(ASSETS).filter(f => f.endsWith('.drc')).sort()
-    .filter(f => readFileSync(join(ASSETS, f)).length <= MAX_SEED_BYTES);
-seeds.forEach((file, si) => {
-    const buf = readFileSync(join(ASSETS, file));
-    for (const [input, desc] of mutations(buf, si)) {
-        check(`${basename(file, '.drc')} ${desc}`, input, 'any');
-    }
+const driver = new Driver(process.argv[2]);
+const cases = part === 0 ? REPROS.map(([name, bytes, expect]) => ({ name, bytes, expect })) : [];
+readdirSync(ASSETS).filter(f => f.endsWith('.drc')).sort().forEach((file, i) => {
+    const seed = readFileSync(join(ASSETS, file));
+    if (seed.length > MAX_SEED_BYTES || i % parts !== part) return;
+    for (const [bytes, what] of mutations(seed, i)) cases.push({ name: `${basename(file, '.drc')} ${what}`, bytes });
 });
+const wanted = google(cases.map(c => c.bytes));
 
-console.log(`fuzz: ${cases} cases over ${seeds.length} seeds, ${counts.ok} decoded, ${counts.fail} rejected, ` +
-    `${failures} failures, memory high-water ${highWaterMB} MB (limit ${MAX_MB})`);
-process.exit(failures === 0 ? 0 : 1);
+let bad = 0;
+let most = 0;
+const counts = { same: 0, refused: 0, 'only ours reads': 0, 'only Google reads': 0, 'stops Google': 0 };
+const why = {};
+cases.forEach(({ name, bytes, expect }, i) => {
+    let failure = '';
+    try {
+        const read = driver.decode(bytes);
+        const want = wanted[i];
+        if (read && expect === 'fail') failure = 'read, but has to be refused';
+        else if (read && want) { failure = driver.difference(want); counts.same++; }
+        else if (want === undefined) counts['stops Google']++;
+        else if (read) { counts['only ours reads']++; if (process.env.SHOW) console.log('ours', name); }
+        else if (want) { counts['only Google reads']++; const e = driver.error(); why[e] = (why[e] ?? 0) + 1; if (process.env.SHOW) console.log('google', name, e); }
+        else counts.refused++;
+    } catch (x) {
+        failure = `trap: ${x.message}`;
+        driver.restart();
+    }
+    const mb = driver.e.memory.buffer.byteLength / 1048576;
+    most = Math.max(most, mb);
+    if (mb > MAX_MB) { failure ||= `${mb} MB of memory`; driver.restart(); }
+    if (failure && ++bad <= 30) console.log(`FAIL ${name}: ${failure}`);
+});
+console.log(`fuzz: ${cases.length} cases, ${bad} failures, ${Object.entries(counts).map(c => c.reverse().join(' ')).join(', ')}, ${most} MB at most`);
+if (process.env.SHOW) console.log(why);
+process.exit(bad ? 1 : 0);

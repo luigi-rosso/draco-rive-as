@@ -1,158 +1,352 @@
-// Public facade for the Draco mesh decoder, mirroring the Luau draco.luau:
-// decodes a Draco bitstream into flat typed-array attributes plus a flat face
-// index array, all in decoded-point order. Errors surface on the result's
-// ok/error fields (the stub runtime cannot throw recoverably).
+// Draco meshes and point clouds, decoded to exactly the values that Google's decoder gives.
 
-import { DecoderBuffer } from "./core/DecoderBuffer";
-import { GeometryAttributeType } from "./attributes/GeometryAttribute";
-import { Decoder } from "./Decode";
-import { DecoderOptions } from "./config/DecoderOptions";
-import { DataType, dataTypeLength } from "./core/DracoTypes";
+import { Decoded, widthOf } from "./internal/decoder";
+import { Arena, get32 } from "./internal/memory";
+import { Field, writeField } from "./internal/output";
+import { DracoMetadata, DracoMetadataEntry } from "./metadata";
+import { DracoEncoder, DracoFile } from "./encoder";
+import { DecoderOptions } from "./options";
+import { DracoAttributeType, DracoDataType } from "./types";
 
-export { DecoderOptions };
+export { DecoderOptions, DracoAttributeType, DracoDataType, DracoEncoder, DracoFile, DracoMetadata, DracoMetadataEntry };
 
-// One decoded attribute in the type the stream declared, numPoints *
-// numComponents values; glTF primitives map their attributes by uniqueId.
+// A component as a number. Whole numbers of a normalized attribute stand for 0 to 1, or -1 to 1.
+function component(p: usize, dataType: i32, normalized: bool): f64 {
+    let v: f64 = 0;
+    let most: f64 = 1;
+    if (dataType == DracoDataType.Int8) {
+        v = load<i8>(p);
+        most = 127;
+    } else if (dataType == DracoDataType.Uint8) {
+        v = load<u8>(p);
+        most = 255;
+    } else if (dataType == DracoDataType.Int16) {
+        v = load<i16>(p);
+        most = 32767;
+    } else if (dataType == DracoDataType.Uint16) {
+        v = load<u16>(p);
+        most = 65535;
+    } else if (dataType == DracoDataType.Int32) {
+        v = load<i32>(p);
+        most = i32.MAX_VALUE;
+    } else if (dataType == DracoDataType.Uint32) {
+        v = load<u32>(p);
+        most = u32.MAX_VALUE;
+    } else if (dataType == DracoDataType.Int64) {
+        v = <f64>load<i64>(p);
+    } else if (dataType == DracoDataType.Uint64) {
+        v = <f64>load<u64>(p);
+    } else if (dataType == DracoDataType.Float32) {
+        v = load<f32>(p);
+    } else if (dataType == DracoDataType.Float64) {
+        v = load<f64>(p);
+    } else if (dataType == DracoDataType.Bool) {
+        v = load<u8>(p);
+    }
+    return normalized ? max<f64>(v / most, -1) : v;
+}
+
+/// One decoded attribute: `numPoints * numComponents` values in the type that the file declares.
 export class DracoAttribute {
+    /// The id that files refer to it by. A glTF primitive's `KHR_draco_mesh_compression` names its attributes this way.
     uniqueId: u32 = 0;
-    attributeType: i32 = GeometryAttributeType.INVALID;
-    dataType: i32 = DataType.INVALID;
+    /// What it is for, a `DracoAttributeType`.
+    attributeType: i32 = -1;
+    /// The type of its components, a `DracoDataType`.
+    dataType: i32 = 0;
+    /// How many components each point has.
     numComponents: i32 = 0;
+    /// Whether whole numbers stand for fractions, as in colors of four bytes.
     normalized: bool = false;
+    /// The values, one point after the other.
     data: ArrayBuffer = new ArrayBuffer(0);
+    /// Metadata that belongs to this attribute, or null.
+    metadata: DracoMetadata? = null;
 
-    // The values as floats: a view sharing data for float attributes, a
-    // converted copy otherwise.
+    /// The values as floats: a view of `data` if they are floats already, or else a copy. Normalized numbers are
+    /// not divided.
     toFloat32(): Float32Array {
-        let dt = this.dataType;
-        if (dt == DataType.FLOAT32) {
+        if (this.dataType == DracoDataType.Float32) {
             return Float32Array.wrap(this.data);
         }
-        let size = dataTypeLength(dt);
-        let count = size > 0 ? this.data.byteLength / size : 0;
-        let out = new Float32Array(count);
-        let src = changetype<usize>(this.data);
-        for (let i = 0; i < count; i++) {
-            let v: f64 = 0;
-            if (dt == DataType.INT8) {
-                v = <f64>load<i8>(src + <usize>i);
-            } else if (dt == DataType.UINT8) {
-                v = <f64>load<u8>(src + <usize>i);
-            } else if (dt == DataType.INT16) {
-                v = <f64>load<i16>(src + (<usize>i << 1));
-            } else if (dt == DataType.UINT16) {
-                v = <f64>load<u16>(src + (<usize>i << 1));
-            } else if (dt == DataType.INT32) {
-                v = <f64>load<i32>(src + (<usize>i << 2));
-            } else if (dt == DataType.UINT32) {
-                v = <f64>load<u32>(src + (<usize>i << 2));
-            } else if (dt == DataType.FLOAT64) {
-                v = load<f64>(src + (<usize>i << 3));
-            }
-            unchecked(out[i] = <f32>v);
+        let width = <i32>widthOf(this.dataType);
+        let out = new Float32Array(width > 0 ? this.data.byteLength / width : 0);
+        let from = changetype<usize>(this.data);
+        for (let i = 0; i < out.length; i++) {
+            store<f32>(out.dataStart + (<usize>i << 2), <f32>component(from + <usize>(i * width), this.dataType, false));
         }
         return out;
     }
 }
 
-// Decoded mesh: each attribute is a flat array of numPoints * components,
-// indexed by faces (numFaces * 3). The named arrays are the first attribute
-// of each type as floats; for float attributes they share memory with
-// attributes[i].data, others convert on first access.
+/// A decoded mesh or point cloud. Check `ok` first.
 export class DracoMesh {
+    /// Whether the file was read. If not, `error` says why and everything else is empty.
     ok: bool = false;
+    /// What is wrong with the file.
     error: string = "";
+    /// How many points, or vertices, there are.
     numPoints: i32 = 0;
+    /// How many triangles there are. A point cloud has none.
     numFaces: i32 = 0;
+    /// Whether the file holds a point cloud.
+    isPointCloud: bool = false;
+    /// Three points for each triangle.
     faces: Int32Array = new Int32Array(0);
-    attributes: Array<DracoAttribute> = new Array<DracoAttribute>();
-    private namedFloats: Map<i32, Float32Array> = new Map<i32, Float32Array>();
+    /// Every attribute, in the file's order.
+    attributes: Array<DracoAttribute> = [];
+    /// Metadata of the whole file, or null.
+    metadata: DracoMetadata? = null;
+    private floats: Map<i32, Float32Array> = new Map<i32, Float32Array>();
 
+    /// Positions, or null. They have three floats for each point unless the attribute says otherwise.
     get positions(): Float32Array? {
-        return this.named(GeometryAttributeType.POSITION);
+        return this.named(DracoAttributeType.Position);
     }
 
+    /// Normals, or null, with three floats for each point as a rule.
     get normals(): Float32Array? {
-        return this.named(GeometryAttributeType.NORMAL);
+        return this.named(DracoAttributeType.Normal);
     }
 
+    /// The first texture coordinates, or null, with two floats for each point as a rule.
     get texcoords(): Float32Array? {
-        return this.named(GeometryAttributeType.TEX_COORD);
+        return this.named(DracoAttributeType.TexCoord);
     }
 
+    /// The first colors as floats, or null. Colors of four bytes go from 0 to 255, and only `decodeVertices` divides them.
     get colors(): Float32Array? {
-        return this.named(GeometryAttributeType.COLOR);
+        return this.named(DracoAttributeType.Color);
     }
 
+    /// The attribute that a glTF file refers to by this id, or null.
     attributeById(uniqueId: u32): DracoAttribute? {
         for (let i = 0; i < this.attributes.length; i++) {
-            let att = this.attributes[i];
-            if (att.uniqueId == uniqueId) {
-                return att;
+            if (this.attributes[i].uniqueId == uniqueId) {
+                return this.attributes[i];
             }
         }
         return null;
     }
 
-    private named(type: i32): Float32Array? {
-        if (this.namedFloats.has(type)) {
-            return this.namedFloats.get(type);
-        }
+    /// The first attribute of a type, or null.
+    attributeOf(type: DracoAttributeType): DracoAttribute? {
         for (let i = 0; i < this.attributes.length; i++) {
-            let att = this.attributes[i];
-            if (att.attributeType == type) {
-                let floats = att.toFloat32();
-                this.namedFloats.set(type, floats);
-                return floats;
+            if (this.attributes[i].attributeType == type) {
+                return this.attributes[i];
             }
         }
         return null;
+    }
+
+    private named(type: DracoAttributeType): Float32Array? {
+        if (this.floats.has(type)) {
+            return this.floats.get(type);
+        }
+        let attribute = this.attributeOf(type);
+        if (attribute == null) {
+            return null;
+        }
+        let floats = attribute.toFloat32();
+        this.floats.set(type, floats);
+        return floats;
     }
 }
 
-// Decodes a Draco mesh bitstream (a .drc file's bytes, or the buffer from a
-// glTF KHR_draco_mesh_compression bufferView).
-export function decode(
-    data: ArrayBuffer, options: DecoderOptions = new DecoderOptions()): DracoMesh {
-    let out = new DracoMesh();
+class LayoutEntry {
+    constructor(
+        public byId: bool,
+        // A unique id or a DracoAttributeType.
+        public which: u32,
+        public offset: i32,
+        public components: i32) {}
+}
 
-    let db = new DecoderBuffer();
-    db.init(data);
+/// Where the attributes of an interleaved vertex go. Everything in it is a float.
+///
+/// ```ts
+/// let layout = new VertexLayout(32)
+///     .add(DracoAttributeType.Position, 0, 3)
+///     .add(DracoAttributeType.Normal, 12, 3)
+///     .add(DracoAttributeType.TexCoord, 24, 2);
+/// ```
+export class VertexLayout {
+    /// @internal
+    entries: Array<LayoutEntry> = [];
 
-    let decoder = new Decoder(options);
-    let result = decoder.decodeMeshFromBuffer(db);
-    let mesh = result.mesh;
-    if (!result.status.ok() || mesh == null) {
-        out.error = result.status.errorMsg;
+    constructor(
+        /// The bytes from one vertex to the next, a multiple of 4.
+        public readonly stride: i32) {}
+
+    /// Puts the first attribute of a type `offset` bytes into the vertex.
+    add(type: DracoAttributeType, offset: i32, components: i32): VertexLayout {
+        return this.put(new LayoutEntry(false, <u32>type, offset, components));
+    }
+
+    /// Puts the attribute with a unique id `offset` bytes into the vertex.
+    addById(uniqueId: u32, offset: i32, components: i32): VertexLayout {
+        return this.put(new LayoutEntry(true, uniqueId, offset, components));
+    }
+
+    private put(entry: LayoutEntry): VertexLayout {
+        assert((this.stride & 3) == 0 && this.stride > 0, "a stride is a multiple of 4");
+        assert(entry.offset >= 0 && (entry.offset & 3) == 0 && entry.offset <= this.stride &&
+            entry.components > 0 && entry.components <= (this.stride - entry.offset) >> 2, "an attribute has to fit into the vertex");
+        this.entries.push(entry);
+        return this;
+    }
+}
+
+/// A mesh as buffers for the GPU. Check `ok` first.
+export class DracoVertices {
+    /// Whether the file was read. If not, `error` says why.
+    ok: bool = false;
+    /// What is wrong with the file.
+    error: string = "";
+    /// How many vertices there are.
+    numPoints: i32 = 0;
+    /// How many triangles there are.
+    numFaces: i32 = 0;
+    /// The vertices, laid out as asked. Normalized numbers become fractions, and what the file does not have is 0.
+    vertices: ArrayBuffer = new ArrayBuffer(0);
+    /// The indices, padded to a multiple of 4 bytes.
+    indices: ArrayBuffer = new ArrayBuffer(0);
+    /// The bytes of an index: 2 up to 65535 vertices, or else 4.
+    indexSize: i32 = 2;
+    /// For each attribute of the layout, whether the file has it.
+    found: Array<bool> = [];
+}
+
+/// Decodes one file after the other and keeps its working memory between them. For a single file, `decode` is enough.
+export class DracoDecoder {
+    private arena: Arena = new Arena();
+
+    constructor(
+        /// Limits for every file that this decodes.
+        public options: DecoderOptions = new DecoderOptions()) {}
+
+    /// Decodes a file into one array for each attribute.
+    decode(data: ArrayBuffer): DracoMesh {
+        let out = new DracoMesh();
+        let read = new Decoded(data, this.arena, this.options);
+        if (read.error.length > 0) {
+            out.error = read.error;
+            return out;
+        }
+        out.ok = true;
+        out.numPoints = <i32>read.points;
+        out.numFaces = <i32>read.faces;
+        out.isPointCloud = read.isCloud;
+        out.faces = read.indices;
+        out.metadata = read.metadata;
+        for (let i = 0; i < read.fields.length; i++) {
+            let field = read.fields[i];
+            let attribute = new DracoAttribute();
+            attribute.uniqueId = field.uniqueId;
+            attribute.attributeType = field.attributeType;
+            attribute.dataType = field.dataType;
+            attribute.numComponents = <i32>field.components;
+            attribute.normalized = field.normalized;
+            let id = read.attributeIds.indexOf(field.uniqueId);
+            if (id >= 0) {
+                attribute.metadata = read.attributeMetadata[id];
+            }
+            let width = widthOf(field.dataType);
+            let stride = field.components * width;
+            attribute.data = new ArrayBuffer(<i32>(read.points * stride));
+            writeField(field, read.points, changetype<usize>(attribute.data), stride, width);
+            out.attributes.push(attribute);
+        }
         return out;
     }
 
-    let numPoints = mesh.numPoints();
-    let numFaces = mesh.numFaces();
-    out.numPoints = numPoints;
-    out.numFaces = numFaces;
-
-    // Faces hold point ids, 3 per corner; copy only when the mesh kept spare
-    // capacity past the decoded range.
-    let faces = mesh.faces;
-    if (faces.length != numFaces * 3) {
-        faces = new Int32Array(numFaces * 3);
-        memory.copy(faces.dataStart, mesh.faces.dataStart, <usize>faces.length << 2);
+    /// Decodes a file straight into one buffer of interleaved vertices and one of indices.
+    decodeVertices(data: ArrayBuffer, layout: VertexLayout): DracoVertices {
+        let out = new DracoVertices();
+        let read = new Decoded(data, this.arena, this.options);
+        let points = read.points;
+        if (read.error.length == 0 && !this.arena.book(<u64>points * layout.stride)) {
+            read.error = "The vertices take more memory than the options allow.";
+        }
+        if (read.error.length > 0) {
+            out.error = read.error;
+            return out;
+        }
+        out.ok = true;
+        out.numPoints = <i32>points;
+        out.numFaces = <i32>read.faces;
+        out.vertices = new ArrayBuffer(<i32>points * layout.stride);
+        for (let i = 0; i < layout.entries.length; i++) {
+            let entry = layout.entries[i];
+            let field: Field? = null;
+            for (let k = 0; k < read.fields.length && field == null; k++) {
+                let candidate = read.fields[k];
+                if (entry.byId ? candidate.uniqueId == entry.which : <u32>candidate.attributeType == entry.which) {
+                    field = candidate;
+                }
+            }
+            out.found.push(field != null);
+            if (field != null) {
+                this.writeFloats(field, points, changetype<usize>(out.vertices) + <usize>entry.offset, layout.stride,
+                    entry.components);
+            }
+        }
+        let count = read.faces * 3;
+        let from = read.indices.dataStart;
+        if (points > 0xffff) {
+            out.indexSize = 4;
+            out.indices = read.indices.buffer;
+            return out;
+        }
+        out.indices = new ArrayBuffer(<i32>(((count << 1) + 3) & ~3));
+        let to = changetype<usize>(out.indices);
+        for (let i: u32 = 0; i < count; i++) {
+            store<u16>(to + (<usize>i << 1), <u16>get32(from, i));
+        }
+        return out;
     }
-    out.faces = faces;
 
-    for (let i = 0; i < mesh.numAttributes(); i++) {
-        let att = mesh.attribute(i);
-        let raw = new DracoAttribute();
-        raw.uniqueId = att.uniqueId;
-        raw.attributeType = att.attributeType;
-        raw.dataType = att.dataType;
-        raw.numComponents = att.numComponents;
-        raw.normalized = att.normalized;
-        raw.data = att.extractRaw(numPoints);
-        out.attributes.push(raw);
+    private writeFloats(field: Field, points: u32, out: usize, stride: i32, components: i32): void {
+        let width = widthOf(field.dataType);
+        if (field.dataType == DracoDataType.Float32 && <u32>components == field.components) {
+            writeField(field, points, out, stride, width);
+            return;
+        }
+        let row = field.components * width;
+        let values = this.arena.take(<usize>points * row);
+        writeField(field, points, values, row, width);
+        let shared = min(<u32>components, field.components);
+        for (let p: u32 = 0; p < points; p++) {
+            for (let k: u32 = 0; k < shared; k++) {
+                store<f32>(out + (<usize>k << 2), <f32>component(values + <usize>(k * width), field.dataType, field.normalized));
+            }
+            values += row;
+            out += stride;
+        }
     }
+}
 
-    out.ok = true;
-    return out;
+/// Decodes a Draco file: a `.drc`, or the bytes of a glTF buffer view that `KHR_draco_mesh_compression` names.
+///
+/// ```ts
+/// let mesh = decode(context.blob("bunny")!.toArrayBuffer());
+/// if (mesh.ok) {
+///     let positions = mesh.positions!;
+/// }
+/// ```
+export function decode(data: ArrayBuffer, options: DecoderOptions = new DecoderOptions()): DracoMesh {
+    return new DracoDecoder(options).decode(data);
+}
+
+/// Decodes a Draco file straight into buffers for the GPU.
+///
+/// ```ts
+/// let layout = new VertexLayout(24)
+///     .add(DracoAttributeType.Position, 0, 3)
+///     .add(DracoAttributeType.Normal, 12, 3);
+/// let mesh = decodeVertices(bytes, layout);
+/// ```
+export function decodeVertices(
+    data: ArrayBuffer, layout: VertexLayout, options: DecoderOptions = new DecoderOptions()): DracoVertices {
+    return new DracoDecoder(options).decodeVertices(data, layout);
 }
