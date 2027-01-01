@@ -1,4 +1,5 @@
 /// @internal
+
 // Draws the README's examples as flat 2D paths, as a GPU canvas does not run inside a page of documentation.
 
 import { Color } from "rive/color";

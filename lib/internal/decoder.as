@@ -1,4 +1,5 @@
 /// @internal
+
 // Reads a whole file. Everything is located first, so that the symbols of all attributes can be read together.
 
 import { DracoMetadata, readMetadata } from "../metadata";

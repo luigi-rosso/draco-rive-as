@@ -1,4 +1,5 @@
 /// @internal
+
 // What an encoder writes: plain values, bits, and range coded answers and symbols.
 
 import { Arena, get32, set32 } from "./memory";

@@ -1,4 +1,5 @@
 /// @internal
+
 // Finds the surface that triangles make and writes how it hangs together. Follows the encoder of
 // blood-3d-formats by Needle Tools, with seams added. Corners are numbered as in connectivity.
 

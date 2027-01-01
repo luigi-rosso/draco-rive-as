@@ -1,3 +1,5 @@
+/// @internal
+
 // The README's second example: the same fish, encoded with 4, 5, 6 and 10 bits for each coordinate. The bars show
 // how large each file is.
 

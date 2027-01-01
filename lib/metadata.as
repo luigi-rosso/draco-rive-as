@@ -83,8 +83,8 @@ class Pending {
     constructor(public parent: DracoMetadata, public depth: i32, public count: u32) {}
 }
 
-/// @internal
 // Null for a damaged file.
+/// @internal
 export function readMetadata(r: Reader, arena: Arena): DracoMetadata? {
     let top = new DracoMetadata();
     let pending: Array<Pending> = [];
@@ -136,8 +136,8 @@ function putName(w: Writer, name: string): void {
     w.bytes(changetype<usize>(bytes), bytes.byteLength);
 }
 
-/// @internal
 // Whether Draco can store it: no name twice in a group or longer than 255 bytes, and no empty value.
+/// @internal
 export function isWritable(metadata: DracoMetadata, depth: i32 = 0): bool {
     let names = new Set<string>();
     for (let i = 0; i < metadata.entries.length; i++) {

@@ -1,4 +1,5 @@
 /// @internal
+
 // Point clouds that a k-d tree was built over, which gives up the order of the points for size.
 
 import { BitCoder } from "./entropy";

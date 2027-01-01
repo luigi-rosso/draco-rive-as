@@ -1,3 +1,5 @@
+/// @internal
+
 // The README's third example: 6000 points scattered over the fish, with a color each, encoded and decoded as a cloud.
 
 import { Context, Layout } from "rive/host";
