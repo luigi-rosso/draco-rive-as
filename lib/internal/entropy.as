@@ -1,4 +1,5 @@
 /// @internal
+
 // Range coded bits and symbols. Reading several symbol runs at once follows blood-3d-formats by Needle Tools.
 
 import { Arena, Reader, bitsAt, set32, zigzag } from "./memory";

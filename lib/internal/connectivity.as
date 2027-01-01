@@ -1,4 +1,5 @@
 /// @internal
+
 // Edgebreaker connectivity, seams, and the orders that values were written in. Corners are numbered four to a
 // face with the last one unused, a layout from blood-3d-formats by Needle Tools.
 

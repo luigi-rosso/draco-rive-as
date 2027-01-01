@@ -1,4 +1,5 @@
 /// @internal
+
 // Raw memory helpers, the scratch arena and the input reader.
 
 export const NONE: u32 = 0xffffffff;

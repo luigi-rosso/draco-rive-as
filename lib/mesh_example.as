@@ -1,3 +1,5 @@
+/// @internal
+
 // The README's first example: a fish of 6.5 KB, decoded when the scene starts.
 
 import { Context, Layout } from "rive/host";

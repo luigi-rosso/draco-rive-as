@@ -1,4 +1,5 @@
 /// @internal
+
 // Turns decoded integers into the values that they stand for, one element per point.
 
 import { get32 } from "./memory";
