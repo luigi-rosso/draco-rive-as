@@ -1,5 +1,5 @@
-/// Limits for files that you do not trust. A file past any of them is refused. They bound memory and not time: a small
-/// file made to be slow can take seconds.
+/// Limits for files that you do not trust. A file past any of them is refused. A small file can
+/// hold anything up to them, so lower limits also bound the time that decoding takes.
 export class DecoderOptions {
     /// The most points, or vertices, that a file may have.
     maxPoints: u32 = 2000000;

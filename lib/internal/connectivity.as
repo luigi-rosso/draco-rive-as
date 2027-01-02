@@ -86,6 +86,95 @@ class Loose {
     activeCount: u32 = 0;
     lost: usize = 0;
     lostCount: u32 = 0;
+    // Corners that were renamed when vertices merged.
+    renamed: u32 = 0;
+    // Once there were many renames: which vertex a number stands for.
+    real: usize = 0;
+}
+
+// Renames per step before merging takes the longer way that no file can make slow.
+const RENAMES: u32 = 4;
+
+@inline function renameLeft(net: Net, k: u32, to: u32): u32 {
+    let n: u32 = 0;
+    while (k != NONE) {
+        set32(net.vertex, k, to);
+        k = swingLeft(net.across, k);
+        n++;
+    }
+    return n;
+}
+
+@inline function renameRight(net: Net, k: u32, to: u32): u32 {
+    let n: u32 = 0;
+    while (k != NONE) {
+        set32(net.vertex, k, to);
+        k = swingRight(net.across, k);
+        n++;
+    }
+    return n;
+}
+
+// Whether there are fewer corners to the right of one than to the left of another.
+function isRightShorter(across: usize, left: u32, right: u32): bool {
+    while (true) {
+        left = swingLeft(across, left);
+        if (left == NONE) {
+            return false;
+        }
+        right = swingRight(across, right);
+        if (right == NONE) {
+            return true;
+        }
+    }
+}
+
+function countUp(arena: Arena, count: u32): usize {
+    let list = arena.take(<usize>count << 2);
+    for (let i: u32 = 0; i < count; i++) {
+        set32(list, i, i);
+    }
+    return list;
+}
+
+function renameAll(vertex: usize, corners: u32, to: usize): void {
+    for (let c: u32 = 0; c < corners; c += 4) {
+        for (let k: u32 = 0; k < 3; k++) {
+            set32(vertex, c + k, get32(to, get32(vertex, c + k)));
+        }
+    }
+}
+
+// Lets a vertex go by the number of its twin from now on. A false answer means the file needs too much memory.
+function passOn(net: Net, first: usize, loose: Loose, arena: Arena, limit: u32, v: u32, twin: u32): bool {
+    if (loose.real == 0) {
+        if (!arena.book(<u64>limit * 9)) {
+            return false;
+        }
+        loose.real = countUp(arena, limit);
+    }
+    set32(loose.lost, loose.lostCount++, get32(loose.real, twin));
+    set32(loose.real, twin, get32(loose.real, v));
+    set32(first, twin, get32(first, v));
+    store<u8>(net.rim + <usize>twin, load<u8>(net.rim + <usize>v));
+    return true;
+}
+
+// Gives the vertices that go by the number of another their own back.
+function restoreNumbers(net: Net, first: usize, arena: Arena, steps: u32, limit: u32, real: usize): void {
+    let bytes = <usize>limit << 2;
+    let was = arena.take(bytes);
+    memory.copy(was, first, bytes);
+    let rim = arena.take(limit);
+    memory.copy(rim, net.rim, limit);
+    memory.fill(first, 0xff, bytes);
+    for (let v: u32 = 0; v < limit; v++) {
+        if (get32(was, v) != NONE) {
+            set32(first, get32(real, v), get32(was, v));
+            store<u8>(net.rim + <usize>get32(real, v), load<u8>(rim + <usize>v));
+        }
+    }
+    renameAll(net.vertex, steps << 2, real);
 }
 
 // Edgebreaker's cases as its bits spell them.
@@ -97,7 +186,7 @@ export const E: u32 = 7;
 
 // Makes a face per step. Answers how many vertices there are, or -1 for a damaged file. The steps come from bits, or
 // from lists by valence. With notes it reads bits and notes what the lists would be.
-@inline function grow(s: Steps, net: Net, first: usize, loose: Loose, valence: usize, notes: Array<Array<u32>>, byValence: bool, noting: bool): i32 {
+@inline function grow(s: Steps, arena: Arena, net: Net, first: usize, loose: Loose, valence: usize, notes: Array<Array<u32>>, byValence: bool, noting: bool): i32 {
     let vertex = net.vertex;
     let across = net.across;
     let rim = net.rim;
@@ -106,6 +195,7 @@ export const E: u32 = 7;
     let active = loose.active;
     let activeCount: u32 = 0;
     let count: u32 = 0;
+    let renamed: u32 = 0;
     let context: u32 = 6;
     let lists = s.lists;
     let bit: u32 = 0;
@@ -246,22 +336,25 @@ export const E: u32 = 7;
             if (byValence || noting) {
                 set32(valence, to, get32(valence, to) + get32(valence, twin));
             }
-            if (get32(first, twin) == NONE) {
+            if (twin == to || get32(first, twin) == NONE) {
                 return -1;
             }
             set32(first, to, get32(first, twin));
-            let start = k;
-            while (k != NONE) {
-                set32(vertex, k, to);
-                k = swingLeft(across, k);
-                if (k == start) {
+            let gone = twin;
+            if (renamed > <u32>(steps * RENAMES) && isRightShorter(across, k, c)) {
+                if (!passOn(net, first, loose, arena, limit, to, twin)) {
                     return -1;
                 }
+                if (byValence || noting) {
+                    set32(valence, twin, get32(valence, to));
+                }
+                renameRight(net, c, twin);
+                gone = to;
+            } else {
+                renamed += renameLeft(net, k, to);
+                set32(loose.lost, loose.lostCount++, loose.real == 0 ? twin : get32(loose.real, twin));
             }
-            if (twin != to) {
-                set32(first, twin, NONE);
-                set32(loose.lost, loose.lostCount++, twin);
-            }
+            set32(first, gone, NONE);
             v0 = load<u32>(p);
             v1 = load<u32>(p, 4);
             v2 = load<u32>(p, 8);
@@ -315,19 +408,23 @@ export const E: u32 = 7;
         set32(active, activeCount++, top);
     }
     loose.activeCount = activeCount;
+    loose.renamed = renamed;
+    if (loose.real != 0) {
+        restoreNumbers(net, first, arena, steps, limit, loose.real);
+    }
     return <i32>count;
 }
 
-function growByBits(s: Steps, net: Net, first: usize, loose: Loose): i32 {
-    return grow(s, net, first, loose, 0, [], false, false);
+function growByBits(s: Steps, arena: Arena, net: Net, first: usize, loose: Loose): i32 {
+    return grow(s, arena, net, first, loose, 0, [], false, false);
 }
 
-function growByValence(s: Steps, net: Net, first: usize, loose: Loose, valence: usize): i32 {
-    return grow(s, net, first, loose, valence, [], true, false);
+function growByValence(s: Steps, arena: Arena, net: Net, first: usize, loose: Loose, valence: usize): i32 {
+    return grow(s, arena, net, first, loose, valence, [], true, false);
 }
 
-function growWithNotes(s: Steps, net: Net, first: usize, loose: Loose, valence: usize, notes: Array<Array<u32>>): i32 {
-    return grow(s, net, first, loose, valence, notes, false, true);
+function growWithNotes(s: Steps, arena: Arena, net: Net, first: usize, loose: Loose, valence: usize, notes: Array<Array<u32>>): i32 {
+    return grow(s, arena, net, first, loose, valence, notes, false, true);
 }
 
 // The faces that close what the steps left open.
@@ -376,10 +473,13 @@ function closeHoles(net: Net, first: usize, loose: Loose, inside: BitCoder, made
     return made == faces;
 }
 
-// Moves the last vertices into the gaps that merged ones left. Answers how many there are then.
-function fillGaps(net: Net, first: usize, loose: Loose, count: u32): u32 {
-    let vertex = net.vertex;
-    let across = net.across;
+// Moves the last vertices into the gaps that merged ones left. Answers how many there are then, or NONE for a file that
+// needs too much memory.
+function fillGaps(net: Net, first: usize, loose: Loose, arena: Arena, faces: u32, count: u32): u32 {
+    let renamed = loose.renamed;
+    // Once there were many renames: which vertex a number will stand for.
+    let from: usize = 0;
+    let all = count;
     for (let i: u32 = 0; i < loose.lostCount; i++) {
         let gap = get32(loose.lost, i);
         while (count > 0 && get32(first, count - 1) == NONE) {
@@ -388,24 +488,38 @@ function fillGaps(net: Net, first: usize, loose: Loose, count: u32): u32 {
         if (count == 0 || <u32>(count - 1) < gap) {
             continue;
         }
-        let v = count - 1;
+        count--;
+        let v = count;
         let start = get32(first, v);
-        let k = start;
-        do {
-            set32(vertex, k, gap);
-            k = swingLeft(across, k);
-        } while (k != NONE && k != start);
-        if (k == NONE) {
-            k = swingRight(across, start);
-            while (k != NONE) {
-                set32(vertex, k, gap);
-                k = swingRight(across, k);
+        if (from == 0 && renamed > <u32>(faces * RENAMES)) {
+            if (!arena.book(<u64>all * 8)) {
+                return NONE;
+            }
+            from = countUp(arena, all);
+        }
+        if (from != 0) {
+            set32(from, gap, get32(from, v));
+        } else {
+            let k = start;
+            do {
+                set32(net.vertex, k, gap);
+                k = swingLeft(net.across, k);
+                renamed++;
+            } while (k != NONE && k != start);
+            if (k == NONE) {
+                renamed += renameRight(net, swingRight(net.across, start), gap);
             }
         }
         set32(first, gap, start);
         set32(first, v, NONE);
         store<u8>(net.rim + <usize>gap, load<u8>(net.rim + <usize>v));
-        count--;
+    }
+    if (from != 0) {
+        let to = arena.take(<usize>all << 2);
+        for (let v: u32 = 0; v < count; v++) {
+            set32(to, get32(from, v), v);
+        }
+        renameAll(net.vertex, faces << 2, to);
     }
     return count;
 }
@@ -607,13 +721,16 @@ export function readSurface(r: Reader, arena: Arena, maxFaces: u32, notes: Array
     loose.active = arena.take((<usize>steps + 1) << 2);
     loose.lost = arena.take(<usize>steps << 2);
     let count = kind == 2
-        ? growByValence(s, net, first, loose, arena.filled(<usize>s.limit << 2, 0))
-        : notes == null ? growByBits(s, net, first, loose)
-        : growWithNotes(s, net, first, loose, arena.filled(<usize>s.limit << 2, 0), notes);
+        ? growByValence(s, arena, net, first, loose, arena.filled(<usize>s.limit << 2, 0))
+        : notes == null ? growByBits(s, arena, net, first, loose)
+        : growWithNotes(s, arena, net, first, loose, arena.filled(<usize>s.limit << 2, 0), notes);
     if (count < 0 || !closeHoles(net, first, loose, inside, steps, faces)) {
         return null;
     }
-    net.count = layerCount == 0 ? fillGaps(net, first, loose, <u32>count) : <u32>count;
+    net.count = layerCount == 0 ? fillGaps(net, first, loose, arena, faces, <u32>count) : <u32>count;
+    if (net.count == NONE) {
+        return null;
+    }
 
     if (layerCount > 0) {
         let edges = arena.take((<usize>faces * 3 + 1) << 2);
