@@ -5,13 +5,16 @@
 import { DracoMetadata, readMetadata } from "../metadata";
 import { DecoderOptions } from "../options";
 import { DracoAttributeType, DracoDataType } from "../types";
-import { Order, Surface, findOrder, namePoints, readSurface } from "./connectivity";
-import { BitCoder, Run, readRuns, takeSymbols } from "./entropy";
+import { Order, Surface, findOrder, namePoints, readSurface, roomForOrder, roomForPoints } from "./connectivity";
+import { BitCoder, Run, readRuns, roomForRun, takeSymbols } from "./entropy";
 import { readTree } from "./kd_tree";
-import { Arena, Reader, get32, set32, zigzag } from "./memory";
+import { Arena, NONE, Reader, get32, set32, zigzag } from "./memory";
 import { Coding, Field } from "./output";
-import { Places, Sheet, Span, flatValues, followNormals, followValues, isSmallOctahedron, isSmallSpan, leanNormals,
-    meanValues, placeVertices, unfoldTwo, unfoldValues } from "./prediction";
+import { FillPlaces, FindLies, FindPointRows, FlatValues, FollowValues, LeanNormals, MeanValues, NamePoints, ReadFlips, ReadRun,
+    SumNormals, Task, UnfoldValues, Walk, readSides } from "./plan";
+import { LIE, Places, SMALL_PLACE, Sheet, flatValues, followNormals, followValues, isSmallOctahedron, isSmallSpan, leanNormals,
+    meanValues, placeVertices, roomForMean, unfoldTwo, unfoldValues } from "./prediction";
+import { Step, runSteps } from "./steps";
 
 const POSITION: i32 = DracoAttributeType.Position;
 
@@ -41,23 +44,8 @@ export function widthOf(dataType: i32): u32 {
     return dataType == DracoDataType.Int64 || dataType == DracoDataType.Uint64 || dataType == DracoDataType.Float64 ? 8 : 0;
 }
 
-// What is known about an attribute's values before they are read.
-class Task {
-    method: u32 = 0;
-    size: u32 = 0;
-    span: Span = new Span();
-    // The side of the square that directions are folded onto.
-    full: i32 = 0;
-    folds: Array<BitCoder> = [];
-    many: StaticArray<u32> = [0, 0, 0, 0];
-
-    constructor(public field: Field, public order: Order?) {
-        this.size = field.coding == Coding.Octahedral ? 2 : field.components;
-    }
-
-    @inline get normal(): bool {
-        return this.field.coding == Coding.Octahedral;
-    }
+function isPlace(task: Task): bool {
+    return task.order != null && task.size == 3 && task.field.attributeType == POSITION;
 }
 
 export class Decoded {
@@ -76,7 +64,8 @@ export class Decoded {
     private surface: Surface? = null;
     private orders: Array<Order> = [];
 
-    constructor(data: ArrayBuffer, private arena: Arena, private options: DecoderOptions) {
+    // On more than one part, a mesh that is damaged or unusual in any way gives an error, and has to be read on one.
+    constructor(data: ArrayBuffer, private arena: Arena, private options: DecoderOptions, public parts: i32) {
         this.r = new Reader(data);
         arena.reset(options.maxMemory);
         this.error = this.read();
@@ -100,6 +89,9 @@ export class Decoded {
             return "Unsupported geometry type or encoding method.";
         }
         this.isCloud = kind == 0;
+        if (this.isCloud || method == 0) {
+            this.parts = 1;
+        }
         if (major != 2 || (minor != 2 && !(this.isCloud && minor == 3)) || (this.isCloud && method == 1 && minor == 2)) {
             return "Unsupported bitstream version (only Draco 2.2 meshes and 2.3 point clouds are supported).";
         }
@@ -137,13 +129,18 @@ export class Decoded {
     }
 
     private readWalkedFaces(): bool {
-        let surface = readSurface(this.r, this.arena, this.options.maxFaces);
+        let surface = readSurface(this.r, this.arena, this.options.maxFaces, this.parts);
         if (surface == null) {
             return false;
         }
         this.surface = surface;
         this.faces = surface.faces;
         this.indices = new Int32Array(surface.faces * 3);
+        if (this.parts > 1) {
+            let fine = roomForPoints(surface, this.arena);
+            this.points = surface.room;
+            return fine;
+        }
         if (!namePoints(surface, this.arena, this.indices.dataStart)) {
             return false;
         }
@@ -229,6 +226,11 @@ export class Decoded {
         let r = this.r;
         let surface = this.surface!;
         let used: Array<Order> = [];
+        // Numbers without a vertex. All others get a row, once their order is found.
+        let gaps: u32 = 0;
+        for (let v: u32 = 0; v < surface.net.count && this.parts > 1; v++) {
+            gaps += <u32>(get32(surface.first, v) == NONE);
+        }
         for (let i: u32 = 0; i < count; i++) {
             let layer = r.u8();
             let corners = r.u8() != 0;
@@ -248,7 +250,8 @@ export class Decoded {
             }
             if (order == null) {
                 order = new Order(net, method == 1);
-                if (!findOrder(order, surface, this.arena)) {
+                order.rows = <u32>(net.count - gaps);
+                if (!(this.parts > 1 ? roomForOrder(order, this.arena, this.faces, this.points) : findOrder(order, surface, this.arena))) {
                     r.bad = true;
                     return used;
                 }
@@ -310,6 +313,9 @@ export class Decoded {
                 }
             }
         }
+        if (this.parts > 1) {
+            return this.finishOnParts(tasks);
+        }
         readRuns(r, this.arena, runs);
         return !r.bad && this.finish(tasks);
     }
@@ -338,18 +344,23 @@ export class Decoded {
     private readTask(task: Task, runs: Array<Run>): void {
         let r = this.r;
         let field = task.field;
-        let count = field.rows * task.size;
-        let normal = task.normal;
+        let normal = field.coding == Coding.Octahedral;
+        task.size = normal ? 2 : field.components;
         task.method = r.u8();
         // The transform that goes with the values: steps on the octahedron, or in a range.
         if (task.method != NOTHING && r.u8() != (normal ? 3 : 1)) {
             r.bad = true;
             return;
         }
+        let count = field.rows * task.size;
         let signed = !normal || task.method == NOTHING;
         field.values = this.arena.take(<usize>count << 2);
         if (r.u8() > 0) {
+            let before = runs.length;
             takeSymbols(r, this.arena, runs, task.size, signed, field.values, count);
+            if (runs.length > before) {
+                task.run = runs[before];
+            }
         } else {
             let wide = r.u8();
             if (wide == 0 || wide > 4 || <u64>count * wide > <u64>r.left()) {
@@ -450,8 +461,7 @@ export class Decoded {
             if (!this.finishOne(task, places)) {
                 return false;
             }
-            if (spatial && places == null && order != null && task.size == 3 && !task.normal &&
-                task.field.attributeType == POSITION) {
+            if (spatial && places == null && order != null && isPlace(task)) {
                 places = placeVertices(order, this.arena, task.field.values, small);
                 if (places == null) {
                     return false;
@@ -468,7 +478,7 @@ export class Decoded {
             return true;
         }
         if (task.method == FOLLOW) {
-            if (task.normal) {
+            if (task.full > 0) {
                 followNormals(task.full, field.values, field.rows);
             } else {
                 followValues(task.span, task.size, field.values, field.rows);
@@ -479,12 +489,12 @@ export class Decoded {
             return false;
         }
         if (task.method == FLAT) {
-            flatValues(order, task.span, task.size, field.values);
+            flatValues(order, task.span, task.size, field.values, 0, order.rows);
             return true;
         }
         if (task.method == MEAN) {
             return this.arena.book(<u64>this.faces * 48) &&
-                meanValues(order, this.arena, this.faces, task.span, task.folds, task.many, task.size, field.values);
+                meanValues(order, this.arena.take(roomForMean(this.faces, task.size)), this.faces, task.span, task.folds, task.many, task.size, field.values);
         }
         if (places == null) {
             return false;
@@ -500,13 +510,138 @@ export class Decoded {
         let count = task.many[0];
         sheet.sides = this.arena.take(count);
         sheet.left = <i32>count;
-        let coder = task.folds[0];
-        let side: u32 = 1;
-        for (let i: u32 = 0; i < count; i++) {
-            side ^= <u32>!coder.next();
-            store<u8>(sheet.sides + <usize>i, <u8>side);
+        if (this.parts == 1) {
+            readSides(task.folds[0], count, sheet.sides);
         }
         return sheet;
+    }
+
+    // All that is left to do for a mesh, as steps for several cores. The longest chain comes first: where vertices are,
+    // which directions and texture coordinates wait for.
+    private finishOnParts(tasks: Array<Task>): bool {
+        let surface = this.surface!;
+        let arena = this.arena;
+        let faces = this.faces;
+        let walks: Array<Step> = [];
+        for (let i = 0; i < this.orders.length; i++) {
+            walks.push(new Walk(this.orders[i], faces));
+        }
+        let lead = -1;
+        let spatial = false;
+        for (let i = tasks.length - 1; i >= 0; i--) {
+            lead = isPlace(tasks[i]) ? i : lead;
+            spatial = spatial || tasks[i].method == LEAN || tasks[i].method == UNFOLD;
+        }
+        let first: Array<Step> = [];
+        let then: Array<Step> = [new NamePoints(surface, this.indices.dataStart)];
+        let last: Array<Step> = [];
+        let named = then[0];
+        let places: Places? = null;
+        let placed: Step? = null;
+        let lies: Array<FindLies> = [];
+        for (let i = 0; i < walks.length; i++) {
+            let rows = new FindPointRows(this.orders[i], surface);
+            rows.needs = [walks[i], named];
+            last.push(rows);
+        }
+        // The one with the places goes first, as the others need its step.
+        for (let n = lead < 0 ? 0 : -1; n < tasks.length; n++) {
+            if (n == lead) {
+                continue;
+            }
+            let i = n < 0 ? lead : n;
+            let task = tasks[i];
+            let field = task.field;
+            let order = task.order!;
+            let walked = walks[this.orders.indexOf(order)];
+            let steps = i == lead ? first : then;
+            if (!steps.includes(walked) && !first.includes(walked)) {
+                steps.push(walked);
+            }
+            let read: Step? = null;
+            let run = task.run;
+            if (run != null) {
+                if (!roomForRun(run, arena)) {
+                    return false;
+                }
+                read = new ReadRun(run, changetype<usize>(this.r.data) + 8);
+                steps.push(read);
+            }
+            let needs: Array<Step> = read == null ? [walked] : [walked, read];
+            let values: Step? = null;
+            if (task.method == FLAT) {
+                values = new FlatValues(task, walked, read);
+            } else if (task.method == FOLLOW) {
+                values = new FollowValues(task);
+            } else if (task.method == MEAN) {
+                if (!arena.book(<u64>faces * 48)) {
+                    return false;
+                }
+                values = new MeanValues(task, arena.take(roomForMean(faces, task.size)), faces);
+            } else if (task.method != NOTHING) {
+                let count = order.net.count;
+                if (places == null || placed == null || lead > i || !arena.book(<u64>count * 64)) {
+                    return false;
+                }
+                needs.push(placed);
+                if (task.method == LEAN) {
+                    if (!isSmallOctahedron(task.full)) {
+                        return false;
+                    }
+                    let sums = new SumNormals(places, order, faces, arena.take(<usize>count << 5), this.parts);
+                    sums.needs = [placed];
+                    let flips = new ReadFlips(task.folds[0], order.rows, arena.take(order.rows));
+                    last.push(sums);
+                    then.push(flips);
+                    needs.push(sums);
+                    needs.push(flips);
+                    values = new LeanNormals(task, sums.sums, flips.turned);
+                } else {
+                    if (!isSmallSpan(task.span)) {
+                        return false;
+                    }
+                    let found: FindLies? = null;
+                    for (let k = 0; k < lies.length; k++) {
+                        found = lies[k].order == order ? lies[k] : found;
+                    }
+                    if (found == null) {
+                        found = new FindLies(order, places, arena.take(<usize>order.rows * LIE));
+                        found.needs = [walked, placed];
+                        last.push(found);
+                        lies.push(found);
+                    }
+                    needs.push(found);
+                    values = new UnfoldValues(task, this.sheetOf(task), found.lies);
+                }
+            }
+            if (values != null) {
+                values.needs = needs;
+                (i == lead ? first : last).push(values);
+            }
+            if (i == lead && spatial && task.method != NOTHING && task.span.low >= 0 && <u32>task.span.high < SMALL_PLACE) {
+                let count = order.net.count;
+                if (!arena.book(<u64>count * 32)) {
+                    return false;
+                }
+                places = new Places(order.net);
+                places.small = true;
+                places.at = arena.take(<usize>count << 5);
+                placed = new FillPlaces(places, task);
+                placed.needs = [values == null ? walked : values];
+                first.push(placed);
+            }
+        }
+        // Attributes that are only bytes still need the rows of points.
+        for (let i = 0; i < walks.length; i++) {
+            if (!first.includes(walks[i]) && !then.includes(walks[i])) {
+                then.push(walks[i]);
+            }
+        }
+        if (!runSteps(first.concat(then).concat(last), this.parts)) {
+            return false;
+        }
+        this.points = surface.points;
+        return this.points <= this.options.maxPoints;
     }
 
     // Every group of a k-d tree cloud is one tree over all of its attributes' components.

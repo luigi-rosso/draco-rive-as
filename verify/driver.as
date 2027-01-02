@@ -1,7 +1,10 @@
 // What verify's node scripts call: decode a file from raw memory and look at the result.
 
+import { Parallel } from "rive/parallel";
+
 import { DecoderOptions, DracoAttributeType, DracoDecoder, DracoEncoder, DracoFile, DracoMesh, DracoMetadata, DracoMetadataEntry, DracoVertices, VertexLayout }
     from "../lib/draco";
+import { runSteps } from "../lib/internal/steps";
 
 const nothing = new ArrayBuffer(0);
 const noMesh = new DracoMesh();
@@ -12,6 +15,21 @@ let input: ArrayBuffer = nothing;
 let mesh: DracoMesh = noMesh;
 let vertices: DracoVertices = noVertices;
 let mark: usize = 0;
+
+// Memory that stays. Comes before every alloc.
+export function keep(size: i32): usize {
+    return changetype<usize>(new ArrayBuffer(size));
+}
+
+export function setCores(count: i32): void {
+    options.maxCores = count;
+}
+
+// Makes what parallel calls keep between them, which alloc would give back. Answers how many parts they get.
+export function warmUp(): i32 {
+    runSteps([], Parallel.size());
+    return Parallel.size();
+}
 
 // Gives back the memory of the last decode, as a frame's end does.
 export function alloc(size: i32): usize {

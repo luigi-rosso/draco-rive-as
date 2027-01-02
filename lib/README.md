@@ -13,6 +13,7 @@ Every file decodes to exactly the bytes that Google's decoder gives.
 - **An encoder** for triangles and points, whose files any Draco decoder reads
 - **Point clouds**, both ways
 - **Buffers for the GPU**: interleaved vertices and indices in one call
+- **Several cores** for large meshes, without any setup
 - **Metadata**, both ways
 - **Limits** on points, faces and memory, so a damaged file gives an error and never a crash
 
@@ -43,6 +44,8 @@ if (mesh.ok) {
 - `normals`, `texcoords` and `colors` work the same way, and are null if the file has none.
 - For glTF, pass the bytes of the buffer view that `KHR_draco_mesh_compression` names, and find each attribute by its
   id with `mesh.attributeById(id)`.
+- Meshes of more than 8 KB decode on up to four cores where the device and the page allow threads. Set `maxCores` in
+  `DecoderOptions` for more or fewer. The result is the same on any number.
 - Decode one large file per frame. Working memory is given back when a frame ends.
 
 ## Straight to the GPU

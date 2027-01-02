@@ -5,7 +5,7 @@ import { readFileSync } from 'fs';
 import { basename } from 'path';
 import { Driver, files, google } from './driver.mjs';
 
-const driver = new Driver(process.argv[2]);
+const driver = await Driver.open(process.argv[2]);
 const paths = files();
 
 // Bits for positions, normals, texture coordinates and the rest. 0 keeps floats.
@@ -48,7 +48,7 @@ let bad = 0;
 const made = [];
 for (const file of paths) {
     const source = readFileSync(file);
-    BITS.forEach((bits, k) => {
+    for (const [k, bits] of BITS.entries()) {
         const name = `${basename(file, '.drc')} at ${bits}`;
         try {
             const pair = [1, 0].map(keep => {
@@ -56,7 +56,7 @@ for (const file of paths) {
                 if (!driver.e.encode(...bits, keep, k & 1)) throw new Error(text(driver.e.fileErrorPtr(), driver.e.fileErrorLength()));
                 return Buffer.from(new Uint8Array(driver.e.memory.buffer, driver.e.filePtr(), driver.e.fileSize()));
             });
-            if (!pair[0]) return;
+            if (!pair[0]) continue;
             const [kept, small] = pair.map(b => {
                 if (!driver.decode(b)) throw new Error(`not read back: ${driver.error()}`);
                 return contents();
@@ -66,9 +66,9 @@ for (const file of paths) {
         } catch (x) {
             bad++;
             console.log(`FAIL ${name}: ${x.message}`);
-            driver.restart();
+            await driver.restart();
         }
-    });
+    }
 }
 for (const which of ['kept', 'small']) {
     const wanted = google(made.map(m => m[which]));

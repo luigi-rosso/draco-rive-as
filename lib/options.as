@@ -7,4 +7,7 @@ export class DecoderOptions {
     maxFaces: u32 = 4000000;
     /// About the most bytes of memory that decoding may take, with the decoded values.
     maxMemory: u32 = 512 << 20;
+    /// The most cores that decode a large mesh together. The result is the same on any number of them, and scripts that
+    /// run in a job get one.
+    maxCores: i32 = 4;
 }

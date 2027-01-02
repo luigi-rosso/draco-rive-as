@@ -3,8 +3,11 @@
 // Edgebreaker connectivity, seams, and the orders that values were written in. Corners are numbered four to a
 // face with the last one unused, a layout from blood-3d-formats by Needle Tools.
 
+import { Parallel } from "rive/parallel";
+
 import { BitCoder, Run, readRuns, takeSymbols } from "./entropy";
 import { Arena, NONE, Reader, bitsAt, get32, set32 } from "./memory";
+import { Outcome, Step, runSteps } from "./steps";
 
 @inline export function nextCorner(c: u32): u32 {
     return select<u32>(c - 2, c + 1, (c & 3) == 2);
@@ -55,6 +58,9 @@ export class Surface {
     // Per point: a corner that has it.
     points: u32 = 0;
     pointCorners: usize = 0;
+    // Room for that many of them, and per vertex its point.
+    room: u32 = 0;
+    named: usize = 0;
 }
 
 // What a split takes with its place in every list.
@@ -562,14 +568,13 @@ function tornEdges(coder: BitCoder, edges: usize, count: u32, out: usize): u32 {
 }
 
 // The surface cut open along seams. What is not at a seam keeps its number, new ones follow.
-function tear(arena: Arena, base: Net, first: usize, faces: u32, seams: usize, seamCount: u32): Net? {
-    let net = new Net();
+function tear(net: Net, base: Net, first: usize, faces: u32, seams: usize, seamCount: u32): bool {
     let bytes = <usize>faces << 4;
-    let across = arena.take(bytes);
+    let across = net.across;
     memory.copy(across, base.across, bytes);
-    let vertex = arena.take(bytes);
+    let vertex = net.vertex;
     memory.copy(vertex, base.vertex, bytes);
-    let rim = arena.take(<usize>base.count + (<usize>seamCount << 1));
+    let rim = net.rim;
     memory.copy(rim, base.rim, base.count);
     let count = base.count;
     for (let i: u32 = 0; i < seamCount; i++) {
@@ -586,7 +591,7 @@ function tear(arena: Arena, base: Net, first: usize, faces: u32, seams: usize, s
         store<u8>(rim + <usize>v, <u8>(OPEN | TORN));
         let from = get32(first, v);
         if (from == NONE) {
-            return null;
+            return false;
         }
         let start = from;
         while (true) {
@@ -595,7 +600,7 @@ function tear(arena: Arena, base: Net, first: usize, faces: u32, seams: usize, s
                 break;
             }
             if (k == from) {
-                return null;
+                return false;
             }
             start = k;
         }
@@ -604,7 +609,7 @@ function tear(arena: Arena, base: Net, first: usize, faces: u32, seams: usize, s
         while (k != NONE && k != start) {
             if (get32(across, nextCorner(k)) == NONE) {
                 if (count >= <u32>(base.count + (seamCount << 1))) {
-                    return null;
+                    return false;
                 }
                 id = count++;
                 store<u8>(rim + <usize>id, <u8>OPEN);
@@ -613,16 +618,63 @@ function tear(arena: Arena, base: Net, first: usize, faces: u32, seams: usize, s
             k = swingRight(base.across, k);
         }
     }
-    net.vertex = vertex;
-    net.across = across;
-    net.rim = rim;
     net.count = count;
+    return true;
+}
+
+// An empty net with memory for a tear along up to seamCount seams, or null if there is none left.
+function roomToTear(arena: Arena, base: Net, faces: u32, seamCount: u32): Net? {
+    let rim = <u64>base.count + (<u64>seamCount << 1);
+    if (!arena.book(<u64>faces * 32 + rim)) {
+        return null;
+    }
+    let net = new Net();
+    net.across = arena.take(<usize>faces << 4);
+    net.vertex = arena.take(<usize>faces << 4);
+    net.rim = arena.take(<usize>rim);
     return net;
+}
+
+// Finds the seams of a layer and cuts along them.
+class Cut extends Step {
+    private seams: usize;
+
+    constructor(
+        private coder: BitCoder,
+        private surface: Surface,
+        public net: Net,
+        arena: Arena,
+        private edges: usize,
+        private edgeCount: u32) {
+        super();
+        this.seams = arena.take(<usize>edgeCount << 2);
+    }
+
+    override work(piece: u32): Outcome {
+        let seamCount = tornEdges(this.coder, this.edges, this.edgeCount, this.seams);
+        return tear(this.net, this.surface.net, this.surface.first, this.surface.faces, this.seams, seamCount)
+            ? Outcome.Done : Outcome.Damaged;
+    }
+}
+
+// Every layer with seams on a core of its own. False for a damaged file or one that takes too much memory.
+function cutLayers(surface: Surface, arena: Arena, coders: Array<BitCoder>, edges: usize, edgeCount: u32, parts: i32): bool {
+    let steps: Array<Step> = [];
+    for (let i = 0; i < coders.length; i++) {
+        let net = roomToTear(arena, surface.net, surface.faces, edgeCount);
+        if (net == null || !arena.book(<u64>edgeCount * 4)) {
+            return false;
+        }
+        surface.layers.push(net);
+        surface.torn.push(net);
+        steps.push(new Cut(coders[i], surface, net, arena, edges, edgeCount));
+    }
+    return runSteps(steps, parts);
 }
 
 // Reads the surface of an Edgebreaker mesh. Null for a damaged file. For steps in bits, notes takes what they would
 // be as six lists by valence.
-export function readSurface(r: Reader, arena: Arena, maxFaces: u32, notes: Array<Array<u32>>? = null): Surface? {
+export function readSurface(r: Reader, arena: Arena, maxFaces: u32, parts: i32, notes: Array<Array<u32>>? = null): Surface? {
     let kind = r.u8();
     let named = r.varint();
     let faces = r.varint();
@@ -735,6 +787,9 @@ export function readSurface(r: Reader, arena: Arena, maxFaces: u32, notes: Array
     if (layerCount > 0) {
         let edges = arena.take((<usize>faces * 3 + 1) << 2);
         let edgeCount = innerEdges(net.across, faces, edges);
+        if (parts > 1 && seamCoders.length > 1) {
+            return cutLayers(surface, arena, seamCoders, edges, edgeCount, parts) ? surface : null;
+        }
         let seams = arena.take(<usize>edgeCount << 2);
         for (let i: u32 = 0; i < layerCount; i++) {
             let seamCount = tornEdges(seamCoders[i], edges, edgeCount, seams);
@@ -742,11 +797,8 @@ export function readSurface(r: Reader, arena: Arena, maxFaces: u32, notes: Array
                 surface.layers.push(net);
                 continue;
             }
-            if (!arena.book(<u64>faces * 32 + <u64>net.count + (<u64>seamCount << 1))) {
-                return null;
-            }
-            let torn = tear(arena, net, first, faces, seams, seamCount);
-            if (torn == null) {
+            let torn = roomToTear(arena, net, faces, seamCount);
+            if (torn == null || !tear(torn, net, first, faces, seams, seamCount)) {
                 return null;
             }
             surface.layers.push(torn);
@@ -776,8 +828,26 @@ function firstChange(surface: Surface, c: u32): u32 {
     return c;
 }
 
+// Memory for namePoints. False if there is none left.
+export function roomForPoints(surface: Surface, arena: Arena): bool {
+    let count = surface.net.count;
+    if (surface.layers.length == 0) {
+        surface.room = count;
+        surface.pointCorners = surface.first;
+        return true;
+    }
+    let room = surface.torn.length == 0 ? count : surface.faces * 3;
+    if (!arena.book(<u64>room * 4 + <u64>count * 4)) {
+        return false;
+    }
+    surface.room = room;
+    surface.pointCorners = arena.take(<usize>room << 2);
+    surface.named = arena.filled(<usize>count << 2, 0xff);
+    return true;
+}
+
 // Names the points of all faces. Around a vertex a new one starts where any layer has a new value.
-export function namePoints(surface: Surface, arena: Arena, indices: usize): bool {
+export function nameAll(surface: Surface, indices: usize): bool {
     let net = surface.net;
     let vertex = net.vertex;
     let across = net.across;
@@ -791,18 +861,14 @@ export function namePoints(surface: Surface, arena: Arena, indices: usize): bool
             }
         }
         surface.points = net.count;
-        surface.pointCorners = first;
         for (let f: u32 = 0; f < faces; f++) {
             memory.copy(indices + <usize>(f * 12), vertex + (<usize>f << 4), 12);
         }
         return true;
     }
-    let room = torn.length == 0 ? net.count : faces * 3;
-    if (!arena.book(<u64>room * 4 + <u64>net.count * 4)) {
-        return false;
-    }
-    let corners = arena.take(<usize>room << 2);
-    let point = arena.filled(<usize>net.count << 2, 0xff);
+    let room = surface.room;
+    let corners = surface.pointCorners;
+    let point = surface.named;
     let n: u32 = 0;
     for (let v: u32 = 0; v < net.count; v++) {
         let c = get32(first, v);
@@ -857,8 +923,11 @@ export function namePoints(surface: Surface, arena: Arena, indices: usize): bool
         }
     }
     surface.points = n;
-    surface.pointCorners = corners;
     return true;
+}
+
+export function namePoints(surface: Surface, arena: Arena, indices: usize): bool {
+    return roomForPoints(surface, arena) && nameAll(surface, indices);
 }
 
 // The corner that each row of values was written for, and the row that each vertex has.
@@ -868,9 +937,17 @@ export class Order {
     row: usize = 0;
     // Per point: its row.
     pointRows: usize = 0;
+    // How many rows are there for other cores to go on with.
+    made: u32 = 0;
+    // What the walk works in: which faces are done, and its stacks.
+    done: usize = 0;
+    pool: usize = 0;
 
     constructor(public net: Net, public close: bool) {}
 }
+
+// So many rows wait before other cores hear of them.
+const TELL: u32 = 1024;
 
 // Vertices without a row are NEW or NONE.
 const NEW: u32 = 0xfffffffe;
@@ -880,7 +957,13 @@ const NEW: u32 = 0xfffffffe;
 }
 
 // Depth first. NEW stands for vertices inside the surface. Answers how many rows there are, or NONE.
-function deepOrder(net: Net, faces: u32, row: usize, out: usize, done: usize, stack: usize): u32 {
+function deepOrder(order: Order, faces: u32): u32 {
+    let net = order.net;
+    let row = order.row;
+    let out = order.corners;
+    let done = order.done;
+    let stack = order.pool;
+    let told: u32 = 0;
     let vertex = net.vertex;
     let across = net.across;
     let n: u32 = 0;
@@ -898,6 +981,10 @@ function deepOrder(net: Net, faces: u32, row: usize, out: usize, done: usize, st
             }
         }
         while (true) {
+            if (Parallel.inPart() && <u32>(n - told) >= TELL) {
+                told = n;
+                atomic.store<u32>(changetype<usize>(order) + offsetof<Order>("made"), n);
+            }
             store<u8>(done + <usize>(c >> 2), 1);
             let v = get32(vertex, c);
             let right = get32(across, nextCorner(c));
@@ -954,7 +1041,14 @@ function deepOrder(net: Net, faces: u32, row: usize, out: usize, done: usize, st
 
 // The order with the most known neighbours for each vertex. NEW stands for vertices not seen yet, NONE for
 // seen ones. The three stacks are lists through pool, pairs of a corner and the entry below.
-function closeOrder(net: Net, faces: u32, row: usize, out: usize, done: usize, pool: usize, heads: usize): u32 {
+function closeOrder(order: Order, faces: u32): u32 {
+    let net = order.net;
+    let row = order.row;
+    let out = order.corners;
+    let done = order.done;
+    let heads = order.pool;
+    let pool = heads + 16;
+    memory.fill(heads, 0xff, 12);
     let vertex = net.vertex;
     let across = net.across;
     let used: u32 = 0;
@@ -1032,46 +1126,47 @@ function closeOrder(net: Net, faces: u32, row: usize, out: usize, done: usize, p
     return n;
 }
 
-// Finds the order of a net's values. False for a damaged file.
-export function findOrder(order: Order, surface: Surface, arena: Arena): bool {
-    let net = order.net;
-    let faces = surface.faces;
-    let count = net.count;
-    if (!arena.book(<u64>count * 8 + <u64>faces * (order.close ? 17 : 5) + <u64>surface.points * 4)) {
+// Memory for an order, and for the rows of up to that many points. False if there is none left.
+export function roomForOrder(order: Order, arena: Arena, faces: u32, points: u32): bool {
+    let count = order.net.count;
+    if (!arena.book(<u64>count * 8 + <u64>faces * (order.close ? 17 : 5) + <u64>points * 4)) {
         return false;
     }
-    let row = arena.filled(<usize>count << 2, 0xff);
-    order.row = row;
+    order.row = arena.take(<usize>count << 2);
     order.corners = arena.take(<usize>count << 2);
-    let done = arena.filled(faces, 0);
-    if (order.close) {
-        for (let v: u32 = 0; v < count; v++) {
-            set32(row, v, NEW);
-        }
-        order.rows = closeOrder(net, faces, row, order.corners, done, arena.take(<usize>faces << 4),
-            arena.filled(12, 0xff));
-    } else {
-        for (let v: u32 = 0; v < count; v++) {
-            if (load<u8>(net.rim + <usize>v) == 0) {
-                set32(row, v, NEW);
-            }
-        }
-        order.rows = deepOrder(net, faces, row, order.corners, done, arena.take((<usize>faces + count + 1) << 2));
+    order.done = arena.filled(faces, 0);
+    order.pool = arena.take(order.close ? (<usize>faces << 4) + 16 : (<usize>faces + count + 1) << 2);
+    order.pointRows = arena.take(<usize>points << 2);
+    return true;
+}
+
+// Answers how many rows an order has, or NONE for a damaged file.
+export function walk(order: Order, faces: u32): u32 {
+    let net = order.net;
+    let count = net.count;
+    for (let v: u32 = 0; v < count; v++) {
+        set32(order.row, v, order.close || load<u8>(net.rim + <usize>v) == 0 ? NEW : NONE);
     }
-    if (order.rows == NONE) {
-        return false;
-    }
-    let points = surface.points;
-    let corners = surface.pointCorners;
-    let vertex = net.vertex;
-    let out = arena.take(<usize>points << 2);
-    order.pointRows = out;
-    for (let i: u32 = 0; i < points; i++) {
-        let r = get32(row, get32(vertex, get32(corners, i)));
+    return order.close ? closeOrder(order, faces) : deepOrder(order, faces);
+}
+
+// Finds which row each point has. False for a damaged file.
+export function findPointRows(order: Order, surface: Surface): bool {
+    for (let i: u32 = 0; i < surface.points; i++) {
+        let r = get32(order.row, get32(order.net.vertex, get32(surface.pointCorners, i)));
         if (r >= order.rows) {
             return false;
         }
-        set32(out, i, r);
+        set32(order.pointRows, i, r);
     }
     return true;
+}
+
+// Finds the order of a net's values. False for a damaged file.
+export function findOrder(order: Order, surface: Surface, arena: Arena): bool {
+    if (!roomForOrder(order, arena, surface.faces, surface.points)) {
+        return false;
+    }
+    order.rows = walk(order, surface.faces);
+    return order.rows != NONE && findPointRows(order, surface);
 }

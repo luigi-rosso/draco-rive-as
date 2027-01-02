@@ -1,8 +1,12 @@
 // Draco meshes and point clouds, decoded to exactly the values that Google's decoder gives.
 
+import { Parallel } from "rive/parallel";
+
 import { Decoded, widthOf } from "./internal/decoder";
 import { Arena, get32 } from "./internal/memory";
 import { Field, writeField } from "./internal/output";
+import { PIECE } from "./internal/plan";
+import { Outcome, Step, runSteps } from "./internal/steps";
 import { DracoMetadata, DracoMetadataEntry } from "./metadata";
 import { DracoEncoder, DracoFile } from "./encoder";
 import { DecoderOptions } from "./options";
@@ -217,6 +221,50 @@ export class DracoVertices {
     found: Array<bool> = [];
 }
 
+// Writes an attribute for every point, as floats if components says how many of them.
+class WriteValues extends Step {
+    private width: u32;
+    private row: u32;
+
+    constructor(
+        private field: Field,
+        private points: u32,
+        private out: usize,
+        private stride: i32,
+        private components: u32 = 0,
+        private spare: usize = 0) {
+        super();
+        this.width = widthOf(field.dataType);
+        this.row = field.components * this.width;
+        this.pieces = (points + PIECE - 1) / PIECE;
+    }
+
+    override work(piece: u32): Outcome {
+        let field = this.field;
+        let from = piece * PIECE;
+        let to = min(from + PIECE, this.points);
+        let out = this.out + <usize>from * this.stride;
+        if (this.components == 0) {
+            writeField(field, from, to, out, this.stride, this.width);
+            return Outcome.Done;
+        }
+        let values = this.spare + <usize>from * this.row;
+        writeField(field, from, to, values, this.row, this.width);
+        let shared = min(this.components, field.components);
+        for (let p = from; p < to; p++) {
+            for (let k: u32 = 0; k < shared; k++) {
+                store<f32>(out + (<usize>k << 2), <f32>component(values + <usize>(k * this.width), field.dataType, field.normalized));
+            }
+            values += this.row;
+            out += this.stride;
+        }
+        return Outcome.Done;
+    }
+}
+
+// Smaller files are done before other cores have started.
+const FEW_BYTES: i32 = 8192;
+
 /// Decodes one file after the other and keeps its working memory between them. For a single file, `decode` is enough.
 export class DracoDecoder {
     private arena: Arena = new Arena();
@@ -225,10 +273,16 @@ export class DracoDecoder {
         /// Limits for every file that this decodes.
         public options: DecoderOptions = new DecoderOptions()) {}
 
+    private read(data: ArrayBuffer): Decoded {
+        let parts = data.byteLength < FEW_BYTES ? 1 : max(min(this.options.maxCores, Parallel.size()), 1);
+        let read = new Decoded(data, this.arena, this.options, parts);
+        return read.parts > 1 && read.error.length > 0 ? new Decoded(data, this.arena, this.options, 1) : read;
+    }
+
     /// Decodes a file into one array for each attribute.
     decode(data: ArrayBuffer): DracoMesh {
         let out = new DracoMesh();
-        let read = new Decoded(data, this.arena, this.options);
+        let read = this.read(data);
         if (read.error.length > 0) {
             out.error = read.error;
             return out;
@@ -239,6 +293,7 @@ export class DracoDecoder {
         out.isPointCloud = read.isCloud;
         out.faces = read.indices;
         out.metadata = read.metadata;
+        let steps: Array<Step> = [];
         for (let i = 0; i < read.fields.length; i++) {
             let field = read.fields[i];
             let attribute = new DracoAttribute();
@@ -251,19 +306,19 @@ export class DracoDecoder {
             if (id >= 0) {
                 attribute.metadata = read.attributeMetadata[id];
             }
-            let width = widthOf(field.dataType);
-            let stride = field.components * width;
+            let stride = field.components * widthOf(field.dataType);
             attribute.data = new ArrayBuffer(<i32>(read.points * stride));
-            writeField(field, read.points, changetype<usize>(attribute.data), stride, width);
+            steps.push(new WriteValues(field, read.points, changetype<usize>(attribute.data), stride));
             out.attributes.push(attribute);
         }
+        runSteps(steps, read.parts);
         return out;
     }
 
     /// Decodes a file straight into one buffer of interleaved vertices and one of indices.
     decodeVertices(data: ArrayBuffer, layout: VertexLayout): DracoVertices {
         let out = new DracoVertices();
-        let read = new Decoded(data, this.arena, this.options);
+        let read = this.read(data);
         let points = read.points;
         if (read.error.length == 0 && !this.arena.book(<u64>points * layout.stride)) {
             read.error = "The vertices take more memory than the options allow.";
@@ -276,6 +331,7 @@ export class DracoDecoder {
         out.numPoints = <i32>points;
         out.numFaces = <i32>read.faces;
         out.vertices = new ArrayBuffer(<i32>points * layout.stride);
+        let steps: Array<Step> = [];
         for (let i = 0; i < layout.entries.length; i++) {
             let entry = layout.entries[i];
             let field: Field? = null;
@@ -287,10 +343,13 @@ export class DracoDecoder {
             }
             out.found.push(field != null);
             if (field != null) {
-                this.writeFloats(field, points, changetype<usize>(out.vertices) + <usize>entry.offset, layout.stride,
-                    entry.components);
+                let isFloats = field.dataType == DracoDataType.Float32 && <u32>entry.components == field.components;
+                let spare = isFloats ? 0 : this.arena.take(<usize>points * field.components * widthOf(field.dataType));
+                steps.push(new WriteValues(field, points, changetype<usize>(out.vertices) + <usize>entry.offset, layout.stride,
+                    isFloats ? 0 : entry.components, spare));
             }
         }
+        runSteps(steps, read.parts);
         let count = read.faces * 3;
         let from = read.indices.dataStart;
         if (points > 0xffff) {
@@ -304,25 +363,6 @@ export class DracoDecoder {
             store<u16>(to + (<usize>i << 1), <u16>get32(from, i));
         }
         return out;
-    }
-
-    private writeFloats(field: Field, points: u32, out: usize, stride: i32, components: i32): void {
-        let width = widthOf(field.dataType);
-        if (field.dataType == DracoDataType.Float32 && <u32>components == field.components) {
-            writeField(field, points, out, stride, width);
-            return;
-        }
-        let row = field.components * width;
-        let values = this.arena.take(<usize>points * row);
-        writeField(field, points, values, row, width);
-        let shared = min(<u32>components, field.components);
-        for (let p: u32 = 0; p < points; p++) {
-            for (let k: u32 = 0; k < shared; k++) {
-                store<f32>(out + (<usize>k << 2), <f32>component(values + <usize>(k * width), field.dataType, field.normalized));
-            }
-            values += row;
-            out += stride;
-        }
     }
 }
 

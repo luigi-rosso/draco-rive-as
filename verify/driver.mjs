@@ -16,14 +16,24 @@ export function files() {
 
 const imports = new Proxy({}, { get: () => new Proxy({}, { get: () => () => 0 }) });
 
+// With CORES in the environment, large meshes decode on that many threads.
 export class Driver {
-    constructor(file) {
-        this.module = new WebAssembly.Module(readFileSync(file));
-        this.restart();
+    static async open(file) {
+        const driver = new Driver();
+        driver.bytes = readFileSync(file);
+        await driver.restart();
+        return driver;
     }
 
-    restart() {
-        this.e = new WebAssembly.Instance(this.module, imports).exports;
+    async restart() {
+        const cores = +(process.env.CORES ?? 1);
+        if (cores > 1) {
+            const { openOnCores } = await import('./cores.mjs');
+            this.close?.();
+            [this.e, this.close] = await openOnCores(this.bytes, cores, imports);
+        } else {
+            this.e = new WebAssembly.Instance(new WebAssembly.Module(this.bytes), imports).exports;
+        }
     }
 
     load(bytes) {
