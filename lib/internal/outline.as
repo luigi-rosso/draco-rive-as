@@ -469,7 +469,7 @@ export class Outline {
     private readBack(seams: Array<Answers>, notes: Array<Array<u32>>? = null): Surface {
         let w = new Writer();
         this.write(w, seams);
-        return readSurface(new Reader(w.finish()), this.arena, this.faces, notes)!;
+        return readSurface(new Reader(w.finish()), this.arena, this.faces, 1, notes)!;
     }
 
     // For every inner edge, whether the words on its two sides differ. Null if none do.

@@ -12,6 +12,7 @@ and point clouds in AnimaScript, published as the library `@rive/draco`. [lib/RE
   read them. Ours also refuses files whose triangles name points that do not exist, or whose data ends too early.
 - **Encoding**: Google's decoder reads every file that our encoder writes, to the same bytes as ours, with every
   triangle and point there.
+- **Cores**: the first two hold on several threads too.
 
 ## Fast
 
@@ -28,10 +29,24 @@ them, and AOT is `rive --aot`.
 
 Needle is [blood-3d-formats](https://github.com/needle-tools/blood-3d-formats), whose design our decoder follows.
 
+Files of more than 8 KB decode on up to four cores, or as many as `maxCores` says. The same models on threads in V8, and a
+bumpy torus with normals and texture coordinates:
+
+| Model | Triangles | 1 core | 2 | 4 | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| waterbottle | 4,510 | 0.32 | 0.25 | 0.20 | 0.20 |
+| corset | 18,324 | 1.59 | 1.08 | 0.82 | 0.82 |
+| bunny | 69,451 | 1.98 | 1.40 | 1.37 | 1.39 |
+| torus | 245,000 | 22.9 | 13.6 | 8.8 | 7.6 |
+
+The bunny has only positions, where each waits for the one before. Point clouds and meshes that are not Edgebreaker use one
+core.
+
 At 14, 10 and 12 bits for positions, normals and texture coordinates, files from our encoder are on average 6% smaller than
 Google's at its default level 7, and 3% smaller than at level 10, over 13 models.
 
-The columns for Google and Needle and the sizes were measured by hand on 2026-12-31. `bench/run.sh` measures the last two.
+The columns for Google and Needle and the sizes were measured by hand on 2026-12-31. `bench/run.sh` measures the last
+two, on one core with `--parallel-safe`.
 
 ## Layout
 

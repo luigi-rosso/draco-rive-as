@@ -5,7 +5,7 @@ import { readFileSync } from 'fs';
 import { basename } from 'path';
 import { Driver, files, google } from './driver.mjs';
 
-const driver = new Driver(process.argv[2]);
+const driver = await Driver.open(process.argv[2]);
 const paths = files();
 const buffers = paths.map(f => readFileSync(f));
 const wanted = google(buffers);

@@ -173,7 +173,7 @@ const SLOW = [
     ['points in threes', threes(2048, 2)],
 ];
 
-const driver = new Driver(process.argv[2]);
+const driver = await Driver.open(process.argv[2]);
 const cases = part === 0 ? REPROS.map(([name, bytes, expect]) => ({ name, bytes, expect })) : [];
 readdirSync(ASSETS).filter(f => f.endsWith('.drc')).sort().forEach((file, i) => {
     const seed = readFileSync(join(ASSETS, file));
@@ -186,7 +186,7 @@ let bad = 0;
 let most = 0;
 const counts = { same: 0, refused: 0, 'only ours reads': 0, 'only Google reads': 0, 'stops Google': 0 };
 const why = {};
-cases.forEach(({ name, bytes, expect }, i) => {
+for (const [i, { name, bytes, expect }] of cases.entries()) {
     let failure = '';
     try {
         const read = driver.decode(bytes);
@@ -200,13 +200,13 @@ cases.forEach(({ name, bytes, expect }, i) => {
         else counts.refused++;
     } catch (x) {
         failure = `trap: ${x.message}`;
-        driver.restart();
+        await driver.restart();
     }
     const mb = driver.e.memory.buffer.byteLength / 1048576;
     most = Math.max(most, mb);
-    if (mb > MAX_MB) { failure ||= `${mb} MB of memory`; driver.restart(); }
+    if (mb > MAX_MB) { failure ||= `${mb} MB of memory`; await driver.restart(); }
     if (failure && ++bad <= 30) console.log(`FAIL ${name}: ${failure}`);
-});
+}
 if (part === 0) SLOW.forEach(([name, bytes]) => {
     const start = performance.now();
     const read = driver.decode(bytes);

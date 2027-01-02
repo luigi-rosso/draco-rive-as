@@ -2,6 +2,8 @@
 
 // Range coded bits and symbols. Reading several symbol runs at once follows blood-3d-formats by Needle Tools.
 
+import { Parallel } from "rive/parallel";
+
 import { Arena, Reader, bitsAt, set32, zigzag } from "./memory";
 
 // Yes and no answers. The coder's bytes are read from the last one down to low.
@@ -83,7 +85,13 @@ export class Run {
     low: usize = 0;
     table: usize = 0;
     shift: u32 = 0;
+    listed: bool = false;
+    // How many numbers are there for other cores to go on with.
+    made: u32 = 0;
 }
+
+// So many pairs wait before other cores hear of them, in bytes.
+const TELL: usize = 4096 << 3;
 
 function openRun(r: Reader, arena: Arena, bits: u32, signed: bool, to: usize, count: u32): Run {
     let run = new Run();
@@ -224,7 +232,11 @@ function fillList(run: Run, list: usize, listBits: u32): void {
     let ka: u64 = 0, kb: u64 = 0, kc: u64 = 0;
     let na: u64 = 0, nb: u64 = 0, nc: u64 = 0;
     let ea: u64 = 0, eb: u64 = 0, ec: u64 = 0;
+    let start = oa;
     for (let stop = oa + (<usize>pairs << 3); oa < stop; oa += 8) {
+        if (Parallel.inPart() && ((oa - start) & (TELL - 1)) == 0) {
+            atomic.store<u32>(changetype<usize>(a) + offsetof<Run>("made"), <u32>((oa - start) >> 2));
+        }
         // As many whole bytes are missing from the state as are 0 on top.
         ka = clz(xa) & 56;
         xa <<= ka;
@@ -333,6 +345,40 @@ function readOne(run: Run, floor: usize, listed: bool): i32 {
     return <i32>(<i64>e >> 41);
 }
 
+function repeatOne(run: Run): void {
+    let v = <u32>(<i64>load<u64>(run.symbols) >> 41);
+    for (let k: u32 = 0; k < run.count; k++) {
+        set32(run.to, k, v);
+    }
+}
+
+// Memory to read a run on its own. False if there is none left.
+export function roomForRun(run: Run, arena: Arena): bool {
+    run.listed = run.bits > TABLE_BITS || run.count < FEW;
+    let room: usize = run.listed ? 4 << 12 : ((<usize>1 << run.bits) + 4) << 3;
+    run.table = arena.take(room);
+    return arena.book(room);
+}
+
+// Reads one run. False for a damaged file.
+export function readRun(run: Run, floor: usize): bool {
+    if (run.kinds == 1) {
+        repeatOne(run);
+        return true;
+    }
+    if (run.listed) {
+        fillList(run, run.table, 12);
+        list1(run, floor, run.count >> 1);
+    } else {
+        fillTable(run, run.table);
+        read1(run, floor, run.count >> 1);
+    }
+    if ((run.count & 1) != 0) {
+        store<i32>(run.to + (<usize>(run.count - 1) << 2), readOne(run, floor, run.listed));
+    }
+    return run.at >= run.low;
+}
+
 // Reads every run, long ones first so that little is left to read alone.
 export function readRuns(r: Reader, arena: Arena, runs: Array<Run>): void {
     let floor = changetype<usize>(r.data) + 8;
@@ -342,10 +388,7 @@ export function readRuns(r: Reader, arena: Arena, runs: Array<Run>): void {
     for (let i = 0; i < runs.length; i++) {
         let run = runs[i];
         if (run.kinds == 1) {
-            let v = <u32>(<i64>load<u64>(run.symbols) >> 41);
-            for (let k: u32 = 0; k < run.count; k++) {
-                set32(run.to, k, v);
-            }
+            repeatOne(run);
         } else if (run.count > 0) {
             turn.push(run);
             bits = max(bits, run.bits);

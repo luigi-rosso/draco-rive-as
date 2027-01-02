@@ -33,14 +33,14 @@ export class Field {
     return pointRows == 0 ? p : get32(pointRows, p);
 }
 
-@inline function scaled(field: Field, points: u32, out: usize, stride: usize, size: u32): void {
+@inline function scaled(field: Field, from: u32, to: u32, out: usize, stride: usize, size: u32): void {
     let values = field.values;
     let pointRows = field.pointRows;
     let scale = field.scale;
     let low0 = field.lows[0];
     let low1 = field.lows[1];
     let low2: f32 = size > 2 ? field.lows[2] : 0;
-    for (let p: u32 = 0; p < points; p++) {
+    for (let p = from; p < to; p++) {
         let v = values + (<usize>(rowOf(pointRows, p) * size) << 2);
         store<f32>(out, <f32>load<i32>(v) * scale + low0);
         store<f32>(out, <f32>load<i32>(v, 4) * scale + low1, 4);
@@ -51,17 +51,17 @@ export class Field {
     }
 }
 
-function scaled2(field: Field, points: u32, out: usize, stride: usize): void {
-    scaled(field, points, out, stride, 2);
+function scaled2(field: Field, from: u32, to: u32, out: usize, stride: usize): void {
+    scaled(field, from, to, out, stride, 2);
 }
 
-function scaled3(field: Field, points: u32, out: usize, stride: usize): void {
-    scaled(field, points, out, stride, 3);
+function scaled3(field: Field, from: u32, to: u32, out: usize, stride: usize): void {
+    scaled(field, from, to, out, stride, 3);
 }
 
-function scaledAny(field: Field, points: u32, out: usize, stride: usize): void {
+function scaledAny(field: Field, from: u32, to: u32, out: usize, stride: usize): void {
     let size = field.components;
-    for (let p: u32 = 0; p < points; p++) {
+    for (let p = from; p < to; p++) {
         let v = field.values + (<usize>(rowOf(field.pointRows, p) * size) << 2);
         for (let k: u32 = 0; k < size; k++) {
             store<f32>(out + (<usize>k << 2), <f32>load<i32>(v + (<usize>k << 2)) * field.scale + field.lows[k]);
@@ -87,20 +87,20 @@ const TINY: f32 = 1e-6;
     store<f32>(out, z * k, 8);
 }
 
-function directions(field: Field, points: u32, out: usize, stride: usize): void {
+function directions(field: Field, from: u32, to: u32, out: usize, stride: usize): void {
     let values = field.values;
     let pointRows = field.pointRows;
     let scale = field.scale;
-    for (let p: u32 = 0; p < points; p++) {
+    for (let p = from; p < to; p++) {
         direction(values + (<usize>rowOf(pointRows, p) << 3), scale, out);
         out += stride;
     }
 }
 
 // Integers in their own type, whose low bytes are right for every width.
-function integers(field: Field, points: u32, out: usize, stride: usize, width: u32): void {
+function integers(field: Field, from: u32, to: u32, out: usize, stride: usize, width: u32): void {
     let size = field.components;
-    for (let p: u32 = 0; p < points; p++) {
+    for (let p = from; p < to; p++) {
         let v = field.values + (<usize>(rowOf(field.pointRows, p) * size) << 2);
         if (width == 4) {
             for (let k: usize = 0; k < <usize>size << 2; k += 4) {
@@ -119,31 +119,31 @@ function integers(field: Field, points: u32, out: usize, stride: usize, width: u
     }
 }
 
-function bytes(field: Field, points: u32, out: usize, stride: usize, width: u32): void {
+function bytes(field: Field, from: u32, to: u32, out: usize, stride: usize, width: u32): void {
     let size = <usize>(field.components * width);
     if (field.pointRows == 0 && stride == size) {
-        memory.copy(out, field.values, <usize>points * size);
+        memory.copy(out, field.values + <usize>from * size, <usize>(to - from) * size);
         return;
     }
-    for (let p: u32 = 0; p < points; p++) {
+    for (let p = from; p < to; p++) {
         memory.copy(out, field.values + <usize>rowOf(field.pointRows, p) * size, size);
         out += stride;
     }
 }
 
-// Writes a field's values in the type that the file gives them, a stride of bytes apart.
-export function writeField(field: Field, points: u32, out: usize, stride: usize, width: u32): void {
+// Writes a field's values for a range of points in the type that the file gives them, a stride of bytes apart.
+export function writeField(field: Field, from: u32, to: u32, out: usize, stride: usize, width: u32): void {
     if (field.coding == Coding.Bytes) {
-        bytes(field, points, out, stride, width);
+        bytes(field, from, to, out, stride, width);
     } else if (field.coding == Coding.Integer) {
-        integers(field, points, out, stride, width);
+        integers(field, from, to, out, stride, width);
     } else if (field.coding == Coding.Octahedral) {
-        directions(field, points, out, stride);
+        directions(field, from, to, out, stride);
     } else if (field.components == 3) {
-        scaled3(field, points, out, stride);
+        scaled3(field, from, to, out, stride);
     } else if (field.components == 2) {
-        scaled2(field, points, out, stride);
+        scaled2(field, from, to, out, stride);
     } else {
-        scaledAny(field, points, out, stride);
+        scaledAny(field, from, to, out, stride);
     }
 }

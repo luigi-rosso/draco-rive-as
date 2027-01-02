@@ -3,6 +3,8 @@
 // Values are guessed from those before them, and files hold the steps. An encoder runs this forward: it writes steps
 // gap bytes on. The math in f64 and two sheets in one go follow blood-3d-formats by Needle Tools.
 
+import { Parallel } from "rive/parallel";
+
 import { Net, Order, nextCorner, previousCorner, swingRight } from "./connectivity";
 import { BitCoder } from "./entropy";
 import { Arena, NONE, get32, set32 } from "./memory";
@@ -83,21 +85,21 @@ export function followSteps(span: Span, size: u32, values: usize, rows: u32, gap
 }
 
 // The value that the face across the edge would have here if both lay flat, or else the one before.
-@inline function flat(order: Order, span: Span, size: u32, v: usize, gap: usize, forward: bool): void {
+@inline function flat(order: Order, span: Span, size: u32, v: usize, from: u32, to: u32, gap: usize, forward: bool): void {
     let low = span.low, high = span.high, wide = span.wide;
     let corners = order.corners;
     let row = order.row;
     let vertex = order.net.vertex;
     let across = order.net.across;
-    let rows = order.rows;
     let stride = <usize>size << 2;
-    if (rows > 0) {
+    if (from == 0 && to > 0) {
         for (let k: usize = 0; k < stride; k += 4) {
             store<i32>(v + k + gap, settled(0, load<i32>(v + k), low, high, wide, forward));
         }
     }
-    let out = v + stride;
-    for (let p: u32 = 1; p < rows; p++) {
+    let first = max<u32>(from, 1);
+    let out = v + <usize>first * stride;
+    for (let p = first; p < to; p++) {
         let o = get32(across, get32(corners, p));
         let a = v, b = v, e = out - stride;
         if (o != NONE) {
@@ -126,18 +128,19 @@ export function followSteps(span: Span, size: u32, values: usize, rows: u32, gap
     }
 }
 
-export function flatValues(order: Order, span: Span, size: u32, v: usize): void {
+// Rows from one to another, which need those before them.
+export function flatValues(order: Order, span: Span, size: u32, v: usize, from: u32, to: u32): void {
     if (size == 3) {
-        flat(order, span, 3, v, 0, false);
+        flat(order, span, 3, v, from, to, 0, false);
     } else if (size == 2) {
-        flat(order, span, 2, v, 0, false);
+        flat(order, span, 2, v, from, to, 0, false);
     } else {
-        flat(order, span, size, v, 0, false);
+        flat(order, span, size, v, from, to, 0, false);
     }
 }
 
 export function flatSteps(order: Order, span: Span, size: u32, v: usize, gap: usize): void {
-    flat(order, span, size, v, gap, true);
+    flat(order, span, size, v, 0, order.rows, gap, true);
 }
 
 // Notes the rows of one face, and counts them if all three come before row p.
@@ -178,15 +181,18 @@ function pickFaces(near: usize, found: u32, size: u32, v: usize, out: usize): u3
     return best;
 }
 
+const noLists: Array<Answers> = [];
+
 // The mean of those of the flat faces around that count. For each number of faces a coder says which do.
-@inline function mean(order: Order, arena: Arena, faces: u32, span: Span, folds: Array<BitCoder>, many: StaticArray<u32>, size: u32, v: usize, gap: usize, notes: Array<Answers>, forward: bool): bool {
+@inline function mean(order: Order, room: usize, faces: u32, span: Span, folds: Array<BitCoder>, many: StaticArray<u32>, size: u32, v: usize, gap: usize, notes: Array<Answers>, forward: bool): bool {
     let low = span.low, high = span.high, wide = span.wide;
     let across = order.net.across;
     let bytes = <usize>faces << 4;
     // Per corner: the row there, the row across, and the corner to the left around the same vertex.
-    let rows = arena.take(bytes);
-    let over = arena.filled(bytes, 0xff);
-    let left = arena.filled(bytes, 0xff);
+    let rows = room;
+    let over = rows + bytes;
+    let left = over + bytes;
+    memory.fill(over, 0xff, bytes << 1);
     for (let c: u32 = 0; c < faces << 2; c++) {
         if ((c & 3) != 3) {
             set32(rows, c, get32(order.row, get32(order.net.vertex, c)));
@@ -200,8 +206,8 @@ function pickFaces(near: usize, found: u32, size: u32, v: usize, out: usize): u3
         }
     }
     // Four faces of three rows each, and one more that does not count.
-    let near = arena.take(5 << 4);
-    let sums = arena.take(<usize>size << 2);
+    let near = left + bytes;
+    let sums = near + (5 << 4);
     let stride = <usize>size << 2;
     if (order.rows > 0) {
         for (let k: usize = 0; k < stride; k += 4) {
@@ -247,7 +253,7 @@ function pickFaces(near: usize, found: u32, size: u32, v: usize, out: usize): u3
             for (let at = near, end = near + (<usize>found << 4); at < end; at += 16) {
                 // All bits set if the face counts.
                 let m: i32 = (forward ? (picked & 1) == 0 : folds[found - 1].next()) ? 0 : -1;
-                if (forward) {
+                if (forward && !Parallel.inPart()) {
                     notes[found - 1].push(m == 0);
                     picked >>= 1;
                 }
@@ -296,15 +302,20 @@ function pickFaces(near: usize, found: u32, size: u32, v: usize, out: usize): u3
     return (sum + ((sum >> 31) & (by - 1))) >> bits;
 }
 
-export function meanValues(order: Order, arena: Arena, faces: u32, span: Span, folds: Array<BitCoder>, many: StaticArray<u32>, size: u32, v: usize): bool {
+// How many bytes the mean is worked out in.
+export function roomForMean(faces: u32, size: u32): usize {
+    return <usize>faces * 48 + (5 << 4) + (<usize>size << 2);
+}
+
+export function meanValues(order: Order, room: usize, faces: u32, span: Span, folds: Array<BitCoder>, many: StaticArray<u32>, size: u32, v: usize): bool {
     return size == 3
-        ? mean(order, arena, faces, span, folds, many, 3, v, 0, [], false)
-        : mean(order, arena, faces, span, folds, many, size, v, 0, [], false);
+        ? mean(order, room, faces, span, folds, many, 3, v, 0, noLists, false)
+        : mean(order, room, faces, span, folds, many, size, v, 0, noLists, false);
 }
 
 // Notes takes the answers for each number of faces.
 export function meanSteps(order: Order, arena: Arena, faces: u32, span: Span, size: u32, v: usize, gap: usize, notes: Array<Answers>): void {
-    mean(order, arena, faces, span, [], [0, 0, 0, 0], size, v, gap, notes, true);
+    mean(order, arena.take(roomForMean(faces, size)), faces, span, [], [0, 0, 0, 0], size, v, gap, notes, true);
 }
 
 // The largest whole number whose square is at most v.
@@ -331,7 +342,7 @@ export class Places {
     constructor(public net: Net) {}
 }
 
-const SMALL_PLACE: u32 = 1 << 17;
+export const SMALL_PLACE: u32 = 1 << 17;
 const SMALL_OTHER: i32 = 1 << 20;
 
 export function isSmallSpan(span: Span): bool {
@@ -355,9 +366,16 @@ export function placeVertices(order: Order, arena: Arena, values: usize, others:
     if (!arena.book(bytes)) {
         return null;
     }
+    places.at = arena.take(<usize>bytes);
+    fillPlaces(places, order, values);
+    return places;
+}
+
+export function fillPlaces(places: Places, order: Order, values: usize): void {
+    let at = places.at;
+    let count = places.net.count;
     // Vertices without a row stay at 0.
-    let at = arena.filled(<usize>bytes, 0);
-    places.at = at;
+    memory.fill(at, 0, <usize>count << (places.small ? 5 : 4));
     for (let v: u32 = 0; v < count; v++) {
         let r = get32(order.row, v);
         if (r < order.rows) {
@@ -372,7 +390,6 @@ export function placeVertices(order: Order, arena: Arena, values: usize, others:
             }
         }
     }
-    return places;
 }
 
 // One attribute of texture coordinates. Sides are used up from their end.
@@ -385,10 +402,10 @@ export class Sheet {
 }
 
 // How the triangle at a row lies: the square of its base, how far along the base its tip is, and how high.
-const LIE: usize = 32;
+export const LIE: usize = 32;
 const BATCH: u32 = 32;
 
-function findLies(order: Order, places: Places, from: u32, to: u32, lies: usize): void {
+export function findLies(order: Order, places: Places, from: u32, to: u32, lies: usize): void {
     let vertex = places.net.vertex;
     let at = places.at;
     for (let p = from; p < to; p++) {
@@ -436,7 +453,7 @@ function findLies(order: Order, places: Places, from: u32, to: u32, lies: usize)
             let along = load<i64>(lie, 8);
             let up = load<i64>(lie, 16);
             // With too few sides left stays below 0.
-            if (forward) {
+            if (forward && !Parallel.inPart()) {
                 // The side that comes closer.
                 let far = <i64>load<i32>(out) - au, high = <i64>load<i32>(out, 4) - av;
                 let turned = far * dv - high * du < 0;
@@ -464,29 +481,39 @@ function findLies(order: Order, places: Places, from: u32, to: u32, lies: usize)
 
 // Texture coordinates of one or two attributes, guessed from how each triangle lies in space. How it lies is
 // the same for both, and a row of one does not wait for the other's.
-@inline function unfoldSmall(order: Order, places: Places, arena: Arena, s: Sheet, t: Sheet, both: bool, gap: usize, forward: bool): bool {
+@inline function unfoldRows(order: Order, lies: usize, s: Sheet, t: Sheet, both: bool, from: u32, to: u32, gap: usize, forward: bool): void {
     let named = order.net.vertex;
     let row = order.row;
-    let lies = arena.take(<usize>BATCH * LIE);
     let sl = s.span.low, sh = s.span.high, sw = s.span.wide;
     let tl = t.span.low, th = t.span.high, tw = t.span.wide;
-    for (let first: u32 = 0; first < order.rows; first += BATCH) {
-        let end = min(first + BATCH, order.rows);
-        // The slow part, where no row has to wait for another.
-        findLies(order, places, first, end, lies);
-        let lie = lies;
-        for (let p = first; p < end; p++) {
-            let c = get32(order.corners, p);
-            let a = get32(row, get32(named, nextCorner(c)));
-            let b = get32(row, get32(named, previousCorner(c)));
-            unfoldRow(p, a, b, lie, s, sl, sh, sw, gap, forward);
-            if (both) {
-                unfoldRow(p, a, b, lie, t, tl, th, tw, gap, forward);
-            }
-            lie += LIE;
+    let lie = lies;
+    for (let p = from; p < to; p++) {
+        let c = get32(order.corners, p);
+        let a = get32(row, get32(named, nextCorner(c)));
+        let b = get32(row, get32(named, previousCorner(c)));
+        unfoldRow(p, a, b, lie, s, sl, sh, sw, gap, forward);
+        if (both) {
+            unfoldRow(p, a, b, lie, t, tl, th, tw, gap, forward);
         }
+        lie += LIE;
+    }
+}
+
+@inline function unfoldSmall(order: Order, places: Places, arena: Arena, s: Sheet, t: Sheet, both: bool, gap: usize, forward: bool): bool {
+    let lies = arena.take(<usize>BATCH * LIE);
+    for (let from: u32 = 0; from < order.rows; from += BATCH) {
+        let to = min(from + BATCH, order.rows);
+        // The slow part, where no row has to wait for another.
+        findLies(order, places, from, to, lies);
+        unfoldRows(order, lies, s, t, both, from, to, gap, forward);
     }
     return s.left >= 0 && (!both || t.left >= 0);
+}
+
+// The same for one attribute where all of lies is known.
+export function unfoldKnown(order: Order, lies: usize, s: Sheet): bool {
+    unfoldRows(order, lies, s, s, false, 0, order.rows, 0, false);
+    return s.left >= 0;
 }
 
 export function unfoldTwo(order: Order, places: Places, arena: Arena, s: Sheet, t: Sheet): bool {
@@ -673,10 +700,18 @@ export function followNormals(full: i32, v: usize, rows: u32): void {
 }
 
 // The sum of the normals of the faces around each vertex, as long as the faces are large.
-function sumNormals(places: Places, named: usize, faces: u32, out: usize): void {
+@inline function sum(places: Places, named: usize, faces: u32, out: usize, split: bool, low: u32, high: u32): void {
     let vertex = places.net.vertex;
     let at = places.at;
+    let many = high - low;
     for (let f: u32 = 0; f < faces << 2; f += 4) {
+        let a = get32(named, f), b = get32(named, f + 1), c = get32(named, f + 2);
+        let hasA = !split || <u32>(a - low) < many;
+        let hasB = !split || <u32>(b - low) < many;
+        let hasC = !split || <u32>(c - low) < many;
+        if (split && !hasA && !hasB && !hasC) {
+            continue;
+        }
         let p = at + (<usize>get32(vertex, f) << 5);
         let q = at + (<usize>get32(vertex, f + 1) << 5);
         let r = at + (<usize>get32(vertex, f + 2) << 5);
@@ -686,10 +721,26 @@ function sumNormals(places: Places, named: usize, faces: u32, out: usize): void 
         let x = ey * hz - ez * hy;
         let y = ez * hx - ex * hz;
         let z = ex * hy - ey * hx;
-        add3(out + (<usize>get32(named, f) << 5), x, y, z);
-        add3(out + (<usize>get32(named, f + 1) << 5), x, y, z);
-        add3(out + (<usize>get32(named, f + 2) << 5), x, y, z);
+        if (hasA) {
+            add3(out + (<usize>a << 5), x, y, z);
+        }
+        if (hasB) {
+            add3(out + (<usize>b << 5), x, y, z);
+        }
+        if (hasC) {
+            add3(out + (<usize>c << 5), x, y, z);
+        }
     }
+}
+
+function sumNormals(places: Places, named: usize, faces: u32, out: usize): void {
+    sum(places, named, faces, out, false, 0, 0);
+}
+
+// Only for the vertices from low to high.
+export function sumSomeNormals(places: Places, named: usize, faces: u32, out: usize, low: u32, high: u32): void {
+    memory.fill(out + (<usize>low << 5), 0, <usize>(high - low) << 5);
+    sum(places, named, faces, out, true, low, high);
 }
 
 @inline function add3Large(p: usize, x: i64, y: i64, z: i64): void {
@@ -769,11 +820,11 @@ function leanStep(p: usize, a: i32, b: i32, down: bool, full: i32, half: i32, ga
 }
 
 // Normals, each guessed from the faces around it.
-@inline function lean(order: Order, sums: usize, full: i32, flips: BitCoder, v: usize, gap: usize, notes: Answers, forward: bool): void {
+@inline function lean(order: Order, sums: usize, full: i32, flips: BitCoder, turned: usize, v: usize, from: u32, to: u32, gap: usize, notes: Answers, forward: bool): void {
     let named = order.net.vertex;
     let half = (full - 1) >> 1;
     let scale = <f64>half;
-    for (let p: u32 = 0; p < order.rows; p++) {
+    for (let p = from; p < to; p++) {
         let s = sums + (<usize>get32(named, get32(order.corners, p)) << 5);
         let x = load<f64>(s), y = load<f64>(s, 8), z = load<f64>(s, 16);
         let sum = abs<f64>(x) + abs<f64>(y) + abs<f64>(z);
@@ -790,10 +841,10 @@ function leanStep(p: usize, a: i32, b: i32, down: bool, full: i32, half: i32, ga
         }
         let a = <i32>(x * scale / sum);
         let b = <i32>(y * scale / sum);
-        if (forward) {
+        if (forward && !Parallel.inPart()) {
             notes.push(leanStep(v + (<usize>p << 3), a, b, z < 0, full, half, gap));
         } else {
-            stepNormal(v + (<usize>p << 3), a, b, z < 0, flips.next(), full, half);
+            stepNormal(v + (<usize>p << 3), a, b, z < 0, Parallel.inPart() ? load<u8>(turned + <usize>p) != 0 : flips.next(), full, half);
         }
     }
 }
@@ -802,14 +853,19 @@ const noAnswers = new Answers();
 const noBits = new BitCoder();
 
 function leanSmall(order: Order, sums: usize, full: i32, flips: BitCoder, v: usize): void {
-    lean(order, sums, full, flips, v, 0, noAnswers, false);
+    lean(order, sums, full, flips, 0, v, 0, order.rows, 0, noAnswers, false);
+}
+
+// Some rows, where turned says for each whether it takes the opposite of its guess.
+export function leanSome(order: Order, sums: usize, full: i32, turned: usize, v: usize, from: u32, to: u32): void {
+    lean(order, sums, full, noBits, turned, v, from, to, 0, noAnswers, false);
 }
 
 // Places have to be small.
 export function leanSteps(order: Order, places: Places, arena: Arena, faces: u32, full: i32, v: usize, gap: usize, notes: Answers): void {
     let sums = arena.filled(<usize>order.net.count << 5, 0);
     sumNormals(places, order.net.vertex, faces, sums);
-    lean(order, sums, full, noBits, v, gap, notes, true);
+    lean(order, sums, full, noBits, 0, v, 0, order.rows, gap, notes, true);
 }
 
 function leanLarge(order: Order, sums: usize, full: i32, flips: BitCoder, v: usize): void {
