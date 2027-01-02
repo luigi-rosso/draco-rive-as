@@ -1,11 +1,13 @@
 // Damages the assets in ways that repeat from run to run. No case may trap or grow the memory past MAX_MB, and a
-// file that both decoders read has to come out the same. Usage: node fuzz.mjs driver.wasm [part of parts]
+// file that both decoders read has to come out the same. Files made to be slow have to be read in MAX_MS.
+// Usage: node fuzz.mjs driver.wasm [part of parts]
 
 import { readFileSync, readdirSync } from 'fs';
 import { basename, join } from 'path';
 import { ASSETS, Driver, google } from './driver.mjs';
 
 const MAX_MB = 256;
+const MAX_MS = 2000;
 const MAX_SEED_BYTES = 80000;
 const part = +(process.argv[3] ?? 0);
 const parts = +(process.argv[4] ?? 1);
@@ -97,13 +99,78 @@ function splice(name, at, len, bytes) {
     return Buffer.concat([buf.subarray(0, at), Buffer.from(bytes), buf.subarray(at + len)]);
 }
 
-// Review repros: [description, bytes, expect] where expect is 'fail' or 'any'.
+const word = v => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, v >>> 24];
+
+const head = (kind, method) => [0x44, 0x52, 0x41, 0x43, 0x4F, 2, kind ? 2 : 3, kind, method, 0, 0];
+
+// Range coded answers, where no is the chance of a no in 256.
+function answers(list, no) {
+    const out = [];
+    let state = 4096;
+    for (let i = list.length - 1; i >= 0; i--) {
+        const share = list[i] ? 256 - no : no;
+        if (state >= share << 12) {
+            out.push(state & 255);
+            state >>= 8;
+        }
+        state = (Math.floor(state / share) << 8) + state % share + (list[i] ? 0 : 256 - no);
+    }
+    state -= 4096;
+    out.push(state & 255, (state >> 8) & 255, (state >> 16) | 0x80);
+    return [no, ...varint(out.length), ...out];
+}
+
+// Triangles that wait, and then all join at one vertex.
+function fan(triangles) {
+    const E = 7, S = 1, C = 0;
+    const steps = [E];
+    for (let i = 0; i < triangles; i++) steps.push(E);
+    for (let i = 0; i < triangles; i++) steps.push(S, C, C);
+    const bits = steps.flatMap(s => s === C ? [0] : [s & 1, (s >> 1) & 1, s >> 2]);
+    const bytes = new Uint8Array((bits.length + 7) >> 3);
+    bits.forEach((b, i) => { bytes[i >> 3] |= b << (i & 7); });
+    return Buffer.from([...head(1, 1), 0, ...varint(steps.length * 2), ...varint(steps.length), 0,
+        ...varint(steps.length), ...varint(triangles), 0, ...varint(bytes.length), ...bytes,
+        ...answers([false], 255), 0]);
+}
+
+// Points of 255 numbers per attribute, in threes that a k-d tree halves all the way without splitting them.
+function threes(groups, attributes) {
+    const length = 32;
+    const halvings = attributes * 255 * length;
+    const coders = Array.from({ length: 33 }, () => []);
+    const walk = (points, left) => {
+        if (points === 3) {
+            for (let i = 0; i < left; i++) coders[0].push(true);
+            return;
+        }
+        const wide = 31 - Math.clz32(points);
+        for (let i = 0; i < wide; i++) coders[i].push(false);
+        walk(points / 2, left - 1);
+        walk(points / 2, left - 1);
+    };
+    walk(3 * groups, halvings);
+    const words = [...word(groups * 4), ...new Uint8Array(groups * 4)];
+    return Buffer.from([...head(0, 1), ...word(3 * groups), 1, ...varint(attributes),
+        ...Array.from({ length: attributes }, (_, i) => [4, 6, 255, 0, ...varint(i)]).flat(),
+        6, ...word(length), ...word(3 * groups), ...coders.flatMap(c => answers(c, 1)), ...words, ...words, ...words]);
+}
+
+// Review repros: [description, bytes, expect] where expect is 'fail', 'read' or 'any'.
 const REPROS = [
     ['sequential num_points 0x10000000', splice('seq_ico_compressed', 13, 2, varint(0x10000000)), 'fail'],
     ['sequential num_points 0x01000000', splice('seq_ico_compressed', 13, 2, varint(0x01000000)), 'fail'],
     ['tex coord orientations count', patch('cube_att_cl10', [[137, [0x32]], [181, [0x12]]]), 'any'],
     ['rans state with too few bytes', patch('tetra', [[45, varint(0xFFFFFFFF)]]), 'fail'],
     ['overlong varint index', patch('seq_sparse_varint', [[191, [0x80, 0x80, 0x80, 0x80, 0x01]]]), 'fail'],
+    ['fan that both read', fan(3000), 'read'],
+    ['points in threes that both read', threes(4, 1), 'read'],
+];
+
+// Google's decoder takes too long for these.
+const SLOW = [
+    ['fan', fan(40000)],
+    ['points in threes', threes(2048, 2)],
 ];
 
 const driver = new Driver(process.argv[2]);
@@ -125,6 +192,7 @@ cases.forEach(({ name, bytes, expect }, i) => {
         const read = driver.decode(bytes);
         const want = wanted[i];
         if (read && expect === 'fail') failure = 'read, but has to be refused';
+        else if (expect === 'read' && !(read && want)) failure = 'has to be read by both';
         else if (read && want) { failure = driver.difference(want); counts.same++; }
         else if (want === undefined) counts['stops Google']++;
         else if (read) { counts['only ours reads']++; if (process.env.SHOW) console.log('ours', name); }
@@ -138,6 +206,15 @@ cases.forEach(({ name, bytes, expect }, i) => {
     most = Math.max(most, mb);
     if (mb > MAX_MB) { failure ||= `${mb} MB of memory`; driver.restart(); }
     if (failure && ++bad <= 30) console.log(`FAIL ${name}: ${failure}`);
+});
+if (part === 0) SLOW.forEach(([name, bytes]) => {
+    const start = performance.now();
+    const read = driver.decode(bytes);
+    const ms = performance.now() - start;
+    if (!read || ms > MAX_MS) {
+        bad++;
+        console.log(`FAIL slow ${name}: ${read ? `${Math.round(ms)} ms` : driver.error()}`);
+    }
 });
 console.log(`fuzz: ${cases.length} cases, ${bad} failures, ${Object.entries(counts).map(c => c.reverse().join(' ')).join(', ')}, ${most} MB at most`);
 if (process.env.SHOW) console.log(why);

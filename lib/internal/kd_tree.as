@@ -3,7 +3,7 @@
 // Point clouds that a k-d tree was built over, which gives up the order of the points for size.
 
 import { BitCoder } from "./entropy";
-import { Arena, Reader, get32, set32 } from "./memory";
+import { Arena, NONE, Reader, get32, set32 } from "./memory";
 import { Answers, WordWriter, Writer } from "./writer";
 
 // Bits kept in 32 bit words, first one on top.
@@ -76,6 +76,22 @@ class Numbers {
     }
 }
 
+// The first of the axes that were halved the least. If that is least times, it comes at from or later.
+function leastHalved(halved: usize, size: u32, least: u32, from: u32): u32 {
+    for (let k = from; k < size; k++) {
+        if (get32(halved, k) == least) {
+            return k;
+        }
+    }
+    let axis: u32 = 0;
+    for (let k: u32 = 1; k < size; k++) {
+        if (get32(halved, axis) > get32(halved, k)) {
+            axis = k;
+        }
+    }
+    return axis;
+}
+
 // Fills out with points of size unsigned numbers each. False for a damaged file.
 export function readTree(r: Reader, arena: Arena, size: u32, points: u32, out: usize): bool {
     let level = r.u8();
@@ -97,21 +113,23 @@ export function readTree(r: Reader, arena: Arena, size: u32, points: u32, out: u
     halves.open(r);
     let depth = size * 32 + 2;
     let row = <usize>size * 4;
-    if (r.bad || !arena.book(<u64>depth * (<u64>row * 2 + 12))) {
+    if (r.bad || !arena.book(<u64>depth * (<u64>row * 2 + 16))) {
         return false;
     }
     // Per depth: the cell's corner, and how many times each axis was halved.
     let corners = arena.filled(<usize>depth * row, 0);
     let halvings = arena.filled(<usize>depth * row, 0);
-    // Cells to go: how many points, the last axis, and the depth.
-    let cells = arena.take(<usize>depth * 12);
+    // Cells to go: how many points, the last axis, the depth, and how often the last axis had been halved or NONE. The
+    // last one saves looking at all axes for each of the many halvings that leave a half empty.
+    let cells = arena.take(<usize>depth * 16);
     let cellCount: u32 = 1;
     store<u32>(cells, points);
     store<u32>(cells, 0, 4);
     store<u32>(cells, 0, 8);
+    store<u32>(cells, NONE, 12);
     let made: u32 = 0;
     while (cellCount > 0) {
-        let cell = cells + <usize>--cellCount * 12;
+        let cell = cells + <usize>--cellCount * 16;
         let count = load<u32>(cell);
         let axis = load<u32>(cell, 4);
         let at = load<u32>(cell, 8);
@@ -123,12 +141,7 @@ export function readTree(r: Reader, arena: Arena, size: u32, points: u32, out: u
         if (level < 6) {
             axis = <u32>(axis + 1) == size ? 0 : <u32>(axis + 1);
         } else if (count < 64) {
-            axis = 0;
-            for (let k: u32 = 1; k < size; k++) {
-                if (get32(halved, axis) > get32(halved, k)) {
-                    axis = k;
-                }
-            }
+            axis = leastHalved(halved, size, load<u32>(cell, 12), axis + 1);
         } else {
             axis = axes.take(4);
         }
@@ -160,11 +173,6 @@ export function readTree(r: Reader, arena: Arena, size: u32, points: u32, out: u
             made += count;
             continue;
         }
-        if (<u32>(at + 1) >= depth || <u32>(cellCount + 2) > depth) {
-            return false;
-        }
-        memory.copy(corner + row, corner, row);
-        set32(corner + row, axis, get32(corner, axis) + ((<u32>1) << (length - done - 1)));
         let less = numbers.take(31 - clz<u32>(count));
         let near = count >> 1;
         if (near < less || numbers.words.bad) {
@@ -178,19 +186,30 @@ export function readTree(r: Reader, arena: Arena, size: u32, points: u32, out: u
             far = other;
         }
         set32(halved, axis, done + 1);
+        let middle = get32(corner, axis) + ((<u32>1) << (length - done - 1));
+        if (near == 0 || far == 0) {
+            if (near == 0) {
+                set32(corner, axis, middle);
+            }
+            store<u32>(cell, axis, 4);
+            store<u32>(cell, done, 12);
+            cellCount++;
+            continue;
+        }
+        if (<u32>(at + 1) >= depth || <u32>(cellCount + 2) > depth) {
+            return false;
+        }
+        memory.copy(corner + row, corner, row);
+        set32(corner + row, axis, middle);
         memory.copy(halved + row, halved, row);
-        if (near > 0) {
-            cell = cells + <usize>cellCount++ * 12;
-            store<u32>(cell, near);
-            store<u32>(cell, axis, 4);
-            store<u32>(cell, at, 8);
-        }
-        if (far > 0) {
-            cell = cells + <usize>cellCount++ * 12;
-            store<u32>(cell, far);
-            store<u32>(cell, axis, 4);
-            store<u32>(cell, at + 1, 8);
-        }
+        store<u32>(cell, near);
+        store<u32>(cell, axis, 4);
+        store<u32>(cell, NONE, 12);
+        store<u32>(cell, far, 16);
+        store<u32>(cell, axis, 20);
+        store<u32>(cell, at + 1, 24);
+        store<u32>(cell, NONE, 28);
+        cellCount += 2;
     }
     return made == points;
 }
